@@ -503,6 +503,24 @@
       background: rgba(45, 212, 191, 0.14);
       border-color: rgba(45, 212, 191, 0.3);
     }
+    .checkpoint-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      font-family: var(--rt-mono);
+      flex-shrink: 0;
+      color: #b45309;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+    }
+    :root[data-theme="dark"] .checkpoint-pill {
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(251, 191, 36, 0.32);
+    }
     .step-bottom {
       display: flex;
       align-items: center;
@@ -631,6 +649,7 @@
         optMain: '仅主会话 ({runs} 轮)',
         optSub: '仅子代理 ({subs})',
         subagentTag: '子代理',
+        checkpointTag: '压缩',
         noSubagents: '当前会话暂无 Subagent 或 Swarm 记录。',
         noTiming: '此轮暂无 Hook 毫秒计时（可能发生在插件启用前，或正在首步等待中）。',
         running: '运行中',
@@ -669,6 +688,7 @@
         optMain: 'Main Only ({runs} runs)',
         optSub: 'Subagent Only ({subs})',
         subagentTag: 'Subagent',
+        checkpointTag: 'Compact',
         noSubagents: 'No Subagent or Swarm runs in this conversation.',
         noTiming: 'No Hook timing data for this run yet (may have occurred before plugin was enabled, or awaiting first step).',
         running: 'Running',
@@ -990,6 +1010,7 @@
               <div class="step-title">
                 <span class="step-model" title="${escapeHtml(s.model)}">${escapeHtml(s.displayName || s.baseModel || s.model)}</span>
                 ${thinkingPillHtml(s.thinkingLevel)}
+                ${s.isCheckpoint ? `<span class="checkpoint-pill">${escapeHtml(t('checkpointTag'))}</span>` : ''}
               </div>
               ${pillHtml}
             </div>
