@@ -4,21 +4,168 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { buildSessionDailyBuckets, formatModelDisplayName, parseRuns, readJsonl, toLocalDateKey } from '../../lib/telemetry.mjs';
+import {
+  buildSessionDailyBuckets,
+  formatModelDisplayName,
+  parseCheckpointSteps,
+  parseGeneratorModelMap,
+  parseRuns,
+  readJsonl,
+  toLocalDateKey,
+} from '../../lib/telemetry.mjs';
 import { getContextReport, getTaskLog, refreshCatalog } from './context_service.mjs';
+import { isLoopbackHostname, normalizeLsHostname, writeJsonAtomic } from './context_utils.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ID_RE = /^[0-9a-f-]{8,}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(__dirname, '.data');
+const MODEL_MAP_PATH = join(DATA_DIR, 'antigravity-model-map.json');
+const MAX_TRAJECTORY_BYTES = 32 * 1024 * 1024;
 
-// 会话级增量缓存：key = logsDir -> { transcriptMtime, transcriptSize, timingMtime, timingSize, buckets }
+// 会话级增量缓存：key = logsDir -> { transcriptMtime, transcriptSize, timingMtime, timingSize, modelMapVersion, buckets }
 const dailySessionCache = new Map();
 // ListConversations 短期缓存：key = parentConvId -> { ts, items }
 const childRpcCache = new Map();
+// Checkpoint RPC 短期缓存：key = convId -> { ts, checkpointSteps }
+const checkpointRpcCache = new Map();
+
+let persistedModelMap = loadPersistedModelMap();
+let modelMapVersion = 0;
+
+function loadPersistedModelMap() {
+  if (!existsSync(MODEL_MAP_PATH)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(MODEL_MAP_PATH, 'utf-8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ...parsed };
+    }
+  } catch {
+    // 忽略损坏的本地字典文件
+  }
+  return {};
+}
+
+function mergePersistedModelMap(learnedMap) {
+  if (!learnedMap || typeof learnedMap !== 'object') return false;
+  let changed = false;
+  for (const [placeholder, responseModel] of Object.entries(learnedMap)) {
+    if (!placeholder || !responseModel) continue;
+    if (persistedModelMap[placeholder] !== responseModel) {
+      persistedModelMap[placeholder] = responseModel;
+      changed = true;
+    }
+  }
+  if (changed) {
+    modelMapVersion += 1;
+    try {
+      writeJsonAtomic(MODEL_MAP_PATH, persistedModelMap);
+    } catch {
+      // 持久化失败不影响内存字典生效
+    }
+  }
+  return changed;
+}
+
+function lsServiceRequest(method, body, { timeoutMs = 2500, maxBytes = MAX_TRAJECTORY_BYTES } = {}) {
+  const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!addr || !csrf) return Promise.reject(new Error('no language server address'));
+
+  const base = new URL(addr.startsWith('http') ? addr : `http://${addr}`);
+  const hostname = normalizeLsHostname(base.hostname);
+  const data = JSON.stringify(body || {});
+  const transport = base.protocol === 'https:' ? https : http;
+  const loopback = isLoopbackHostname(hostname);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      fn(val);
+    };
+    const req = transport.request(
+      {
+        hostname,
+        port: base.port,
+        path: `/exa.language_server_pb.LanguageServerService/${method}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-codeium-csrf-token': csrf,
+          'Content-Length': Buffer.byteLength(data),
+        },
+        timeout: timeoutMs,
+        autoSelectFamily: true,
+        rejectUnauthorized: !loopback,
+      },
+      (res) => {
+        const chunks = [];
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes > maxBytes) {
+            req.destroy(new Error(`${method}: response exceeds ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('error', (err) => finish(reject, err));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            finish(reject, new Error(`${method}: HTTP ${res.statusCode}`));
+            return;
+          }
+          try { finish(resolve, JSON.parse(text)); } catch (e) { finish(reject, e); }
+        });
+      },
+    );
+    const wallTimer = setTimeout(() => req.destroy(new Error(`${method}: deadline exceeded`)), timeoutMs + 1000);
+    req.on('timeout', () => req.destroy(new Error(`${method}: timeout`)));
+    req.on('error', (err) => finish(reject, err));
+    req.end(data);
+  });
+}
+
+async function fetchCheckpointStepsAndLearnModelMap(convId, { ttlMs = 2000 } = {}) {
+  const cached = checkpointRpcCache.get(convId);
+  if (cached && Date.now() - cached.ts < ttlMs && cached.modelMapVersion === modelMapVersion) {
+    return cached.checkpointSteps;
+  }
+
+  const body = { cascadeId: convId };
+  const [trajRes, metaRes] = await Promise.allSettled([
+    lsServiceRequest('GetCascadeTrajectory', body),
+    lsServiceRequest('GetCascadeTrajectoryGeneratorMetadata', body),
+  ]);
+
+  let sessionMap = {};
+  if (metaRes.status === 'fulfilled' && metaRes.value) {
+    sessionMap = parseGeneratorModelMap(metaRes.value);
+    mergePersistedModelMap(sessionMap);
+  }
+
+  const checkpointSteps = trajRes.status === 'fulfilled' && trajRes.value
+    ? parseCheckpointSteps(trajRes.value, sessionMap, persistedModelMap)
+    : [];
+
+  checkpointRpcCache.set(convId, {
+    ts: Date.now(),
+    modelMapVersion,
+    checkpointSteps,
+  });
+  return checkpointSteps;
+}
 
 function findAppDataDirs() {
   const dirs = [];
@@ -61,7 +208,7 @@ function resolveConvRootDir(convId) {
   return null;
 }
 
-function readSingleConversationTelemetry(convId) {
+async function readSingleConversationTelemetry(convId, { forceTrajectoryRpc = false } = {}) {
   const logsDir = resolveLogsDir(convId);
   if (!logsDir) return null;
 
@@ -77,7 +224,12 @@ function readSingleConversationTelemetry(convId) {
   try { mtimeMs = Math.max(mtimeMs, statSync(transcriptPath).mtimeMs); } catch {}
   try { mtimeMs = Math.max(mtimeMs, statSync(timingPath).mtimeMs); } catch {}
 
-  const parsed = parseRuns(transcriptRows, timingEvents);
+  const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
+  const checkpointSteps = forceTrajectoryRpc || hasCheckpointRow
+    ? await fetchCheckpointStepsAndLearnModelMap(convId)
+    : [];
+
+  const parsed = parseRuns(transcriptRows, timingEvents, checkpointSteps);
   return { logsDir, transcriptRows, mtimeMs, parsed };
 }
 
@@ -278,7 +430,7 @@ function getFileStamp(path) {
   }
 }
 
-function getSessionDailyBuckets(logsDir) {
+async function getSessionDailyBuckets(convId, logsDir) {
   const fullPath = join(logsDir, 'transcript_full.jsonl');
   const compactPath = join(logsDir, 'transcript.jsonl');
   const transcriptPath = existsSync(fullPath) ? fullPath : compactPath;
@@ -295,18 +447,27 @@ function getSessionDailyBuckets(logsDir) {
     cached.trMtime === trStamp.mtimeMs &&
     cached.trSize === trStamp.size &&
     cached.tmMtime === tmStamp.mtimeMs &&
-    cached.tmSize === tmStamp.size
+    cached.tmSize === tmStamp.size &&
+    cached.modelMapVersion === modelMapVersion
   ) {
     return cached.buckets;
   }
 
-  const buckets = buildSessionDailyBuckets(readJsonl(transcriptPath), readJsonl(timingPath));
+  const transcriptRows = readJsonl(transcriptPath);
+  const timingEvents = readJsonl(timingPath);
+  const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
+  const checkpointSteps = hasCheckpointRow
+    ? await fetchCheckpointStepsAndLearnModelMap(convId, { ttlMs: 10_000 })
+    : [];
+
+  const buckets = buildSessionDailyBuckets(transcriptRows, timingEvents, checkpointSteps);
   dailySessionCache.set(logsDir, {
     transcriptPath,
     trMtime: trStamp.mtimeMs,
     trSize: trStamp.size,
     tmMtime: tmStamp.mtimeMs,
     tmSize: tmStamp.size,
+    modelMapVersion,
     buckets,
   });
   return buckets;
@@ -337,7 +498,7 @@ function finalizeMetrics(acc, sessionCount) {
   };
 }
 
-function computeDailySummary(targetDate) {
+async function computeDailySummary(targetDate) {
   const allDirs = listAllConversationLogsDirs();
   const availableDatesSet = new Set();
 
@@ -355,8 +516,20 @@ function computeDailySummary(targetDate) {
   const sessionIdsForDate = new Set();
   const modelMap = new Map(); // model -> { acc, sessionIds: Set }
 
-  for (const { convId, logsDir } of allDirs) {
-    const buckets = getSessionDailyBuckets(logsDir);
+  const BATCH_SIZE = 4;
+  const bucketResults = [];
+  for (let i = 0; i < allDirs.length; i += BATCH_SIZE) {
+    const batch = allDirs.slice(i, i + BATCH_SIZE);
+    const resolved = await Promise.all(
+      batch.map(async ({ convId, logsDir }) => ({
+        convId,
+        buckets: await getSessionDailyBuckets(convId, logsDir),
+      })),
+    );
+    bucketResults.push(...resolved);
+  }
+
+  for (const { convId, buckets } of bucketResults) {
     if (!buckets) continue;
 
     for (const d of Object.keys(buckets)) {
@@ -485,7 +658,7 @@ app.api('/api/telemetry', async (data) => {
     return { conversationId: convId || null, found: false, runs: [], children: [] };
   }
 
-  const mainData = readSingleConversationTelemetry(convId);
+  const mainData = await readSingleConversationTelemetry(convId, { forceTrajectoryRpc: true });
   if (!mainData) {
     return { conversationId: convId, found: false, runs: [], children: [] };
   }
@@ -510,7 +683,7 @@ app.api('/api/telemetry', async (data) => {
   let maxMtime = mainData.mtimeMs;
   const children = [];
   for (const meta of childMap.values()) {
-    const childData = readSingleConversationTelemetry(meta.conversationId);
+    const childData = await readSingleConversationTelemetry(meta.conversationId);
     if (!childData || childData.parsed.runs.length === 0) continue;
     maxMtime = Math.max(maxMtime, childData.mtimeMs);
     children.push({
@@ -539,10 +712,10 @@ app.api('/api/telemetry', async (data) => {
   };
 }, 'GET');
 
-app.api('/api/daily', (data) => {
+app.api('/api/daily', async (data) => {
   const today = toLocalDateKey(new Date().toISOString());
   const date = typeof data.date === 'string' && DATE_RE.test(data.date) ? data.date : today;
-  return computeDailySummary(date);
+  return await computeDailySummary(date);
 }, 'GET');
 
 app.page('/context.html', () => serveHtml('context.html'));
