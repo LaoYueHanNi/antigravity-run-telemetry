@@ -156,8 +156,12 @@
       cursor: pointer;
       flex-shrink: 0;
     }
-    .date-btn:hover {
+    .date-btn:hover:not(:disabled) {
       background: var(--rt-surface-hover);
+    }
+    .date-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
     }
 
     .topbar {
@@ -714,6 +718,8 @@
         effectiveSpeed: '有效输出速率',
         requestCount: '请求数',
         reqUnit: '次',
+        sessionCount: '会话数',
+        sessUnit: '个',
         estCost: '估算费用',
         cacheHitRate: '缓存命中率',
         tokenUsageTitle: 'Token 用量明细',
@@ -758,6 +764,8 @@
         effectiveSpeed: 'Effective Speed',
         requestCount: 'Requests',
         reqUnit: 'reqs',
+        sessionCount: 'Sessions',
+        sessUnit: '',
         estCost: 'Est. Cost',
         cacheHitRate: 'Cache Hit Rate',
         tokenUsageTitle: 'Token Usage (4 Items)',
@@ -814,10 +822,18 @@
     let lastHash = '';
     let selectedDate = todayDateStr();
     let lastDailyHash = '';
+    const dailyClientCache = new Map();
+    let dailyAbortCtrl = null;
 
     function todayDateStr() {
       const d = new Date();
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function clampDateToToday(dateStr) {
+      const today = todayDateStr();
+      if (!dateStr || dateStr > today) return today;
+      return dateStr;
     }
 
     function shiftDateStr(dateStr, deltaDays) {
@@ -1031,8 +1047,10 @@
       const pIn = (((m.inputTokens || 0) / total) * 100).toFixed(2);
       const pOut = (((m.outputTokens || 0) / total) * 100).toFixed(2);
       const pCache = (((m.cacheReadTokens || 0) / total) * 100).toFixed(2);
-      const extendedCardsHtml = opts.showExtendedKpi
-        ? `
+      const mode = opts.kpiMode || (opts.showExtendedKpi ? 'session' : 'compact');
+      let middleCardsHtml = '';
+      if (mode === 'session') {
+        middleCardsHtml = `
           <div class="card">
             <div class="kpi-label">${escapeHtml(t('avgTtft'))}</div>
             <div class="kpi-value">${fmtMs(m.avgTtftMs)}</div>
@@ -1041,8 +1059,20 @@
             <div class="kpi-label">${escapeHtml(t('requestCount'))}</div>
             <div class="kpi-value">${fmtNum(m.stepCount || 0)}<span class="kpi-unit">${escapeHtml(t('reqUnit'))}</span></div>
           </div>
-        `
-        : '';
+        `;
+      } else if (mode === 'daily') {
+        const sessUnitHtml = t('sessUnit') ? `<span class="kpi-unit">${escapeHtml(t('sessUnit'))}</span>` : '';
+        middleCardsHtml = `
+          <div class="card">
+            <div class="kpi-label">${escapeHtml(t('sessionCount'))}</div>
+            <div class="kpi-value">${fmtNum(m.sessionCount || 0)}${sessUnitHtml}</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">${escapeHtml(t('requestCount'))}</div>
+            <div class="kpi-value">${fmtNum(m.stepCount || 0)}<span class="kpi-unit">${escapeHtml(t('reqUnit'))}</span></div>
+          </div>
+        `;
+      }
 
       const models = opts.showModelBreakdown && Array.isArray(m.modelBreakdown) ? m.modelBreakdown : [];
       const breakdownHtml = models.length > 0
@@ -1077,7 +1107,7 @@
         : '';
 
       return `
-        <div class="${opts.showExtendedKpi ? 'grid-3' : 'grid-2'}">
+        <div class="${mode === 'compact' ? 'grid-2' : 'grid-3'}">
           <div class="card">
             <div class="kpi-label">${escapeHtml(t('avgLatency'))}</div>
             <div class="kpi-value">${fmtMs(m.avgLatencyMs)}</div>
@@ -1086,7 +1116,7 @@
             <div class="kpi-label">${escapeHtml(t('effectiveSpeed'))}</div>
             <div class="kpi-value">${m.effectiveTps !== null && m.effectiveTps !== undefined ? `${m.effectiveTps}<span class="kpi-unit">tok/s</span>` : '—'}</div>
           </div>
-          ${extendedCardsHtml}
+          ${middleCardsHtml}
           <div class="card">
             <div class="kpi-label">${escapeHtml(t('estCost'))}</div>
             <div class="kpi-value">${fmtCost(m.costUsd)}</div>
@@ -1288,7 +1318,7 @@
           </span>
         </div>
 
-        ${renderKpiAndTokenHtml(run, { showExtendedKpi: true, showModelBreakdown: true })}
+        ${renderKpiAndTokenHtml(run, { kpiMode: 'session', showModelBreakdown: true })}
 
         ${timingNotice}
 
@@ -1373,46 +1403,59 @@
           </div>
         `;
 
+      const today = todayDateStr();
+      selectedDate = clampDateToToday(selectedDate);
+      const isToday = selectedDate >= today;
+
       $app.innerHTML = `
         ${renderNavBarHtml()}
 
         <div class="date-bar">
           <button type="button" id="date-prev" class="date-btn" title="${escapeHtml(t('prevDay'))}">‹</button>
-          <input type="date" id="date-picker" class="date-input" value="${escapeHtml(selectedDate)}">
-          <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}">›</button>
+          <input type="date" id="date-picker" class="date-input" value="${escapeHtml(selectedDate)}" max="${escapeHtml(today)}">
+          <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}" ${isToday ? 'disabled' : ''}>›</button>
           <button type="button" id="date-today" class="date-btn">${escapeHtml(t('today'))}</button>
         </div>
 
-        ${renderKpiAndTokenHtml(s)}
+        ${renderKpiAndTokenHtml(s, { kpiMode: 'daily' })}
 
         ${modelsHtml}
       `;
+
+      const switchDailyDate = (nextDate) => {
+        const clamped = clampDateToToday(nextDate);
+        selectedDate = clamped;
+        const p = document.getElementById('date-picker');
+        if (p) p.value = clamped;
+        const nextBtn = document.getElementById('date-next');
+        if (nextBtn) nextBtn.disabled = clamped >= todayDateStr();
+        lastDailyHash = '';
+        if (dailyClientCache.has(clamped)) {
+          const cached = dailyClientCache.get(clamped);
+          lastDailyHash = `${cached.date}:${cached.summary?.stepCount || 0}:${cached.summary?.totalTokens || 0}:${cached.models?.length || 0}`;
+          renderDaily(cached);
+        }
+        pollDaily();
+      };
 
       bindNavBar();
       const picker = document.getElementById('date-picker');
       if (picker) {
         picker.addEventListener('change', (e) => {
           if (e.target.value) {
-            selectedDate = e.target.value;
-            lastDailyHash = '';
-            pollDaily();
+            switchDailyDate(e.target.value);
           }
         });
       }
       document.getElementById('date-prev')?.addEventListener('click', () => {
-        selectedDate = shiftDateStr(selectedDate, -1);
-        lastDailyHash = '';
-        pollDaily();
+        switchDailyDate(shiftDateStr(selectedDate, -1));
       });
       document.getElementById('date-next')?.addEventListener('click', () => {
-        selectedDate = shiftDateStr(selectedDate, 1);
-        lastDailyHash = '';
-        pollDaily();
+        if (selectedDate >= todayDateStr()) return;
+        switchDailyDate(shiftDateStr(selectedDate, 1));
       });
       document.getElementById('date-today')?.addEventListener('click', () => {
-        selectedDate = todayDateStr();
-        lastDailyHash = '';
-        pollDaily();
+        switchDailyDate(todayDateStr());
       });
       syncUnifiedWrap();
     }
@@ -1440,17 +1483,24 @@
 
     async function pollDaily() {
       if (activeTab !== 'daily') return;
+      const reqDate = clampDateToToday(selectedDate);
+      selectedDate = reqDate;
+      if (dailyAbortCtrl) {
+        try { dailyAbortCtrl.abort(); } catch {}
+      }
+      dailyAbortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
       try {
-        const res = await fetch(`/api/daily?date=${encodeURIComponent(selectedDate)}`);
+        const res = await fetch(`/api/daily?date=${encodeURIComponent(reqDate)}`, dailyAbortCtrl ? { signal: dailyAbortCtrl.signal } : undefined);
         const data = await res.json();
-        if (activeTab !== 'daily') return;
+        if (activeTab !== 'daily' || reqDate !== selectedDate) return;
+        dailyClientCache.set(reqDate, data);
         const hash = `${data.date}:${data.summary?.stepCount || 0}:${data.summary?.totalTokens || 0}:${data.models?.length || 0}`;
         if (hash !== lastDailyHash) {
           lastDailyHash = hash;
           renderDaily(data);
         }
       } catch {
-        // 忽略短暂轮询异常
+        // 忽略中断或短暂轮询异常
       }
     }
 

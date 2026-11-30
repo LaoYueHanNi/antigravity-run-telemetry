@@ -29,8 +29,10 @@ const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(__dirname, 
 const MODEL_MAP_PATH = join(DATA_DIR, 'antigravity-model-map.json');
 const MAX_TRAJECTORY_BYTES = 32 * 1024 * 1024;
 
-// 会话级增量缓存：key = logsDir -> { transcriptMtime, transcriptSize, timingMtime, timingSize, modelMapVersion, buckets }
+// 会话级增量缓存：key = logsDir -> { transcriptPath, trMtime, trSize, tmMtime, tmSize, hasCheckpointRow, modelMapVersion, buckets }
 const dailySessionCache = new Map();
+// 按日期汇总缓存：key = targetDate -> { ts, signature, data }
+const dailySummaryCache = new Map();
 // ListConversations 短期缓存：key = parentConvId -> { ts, items }
 const childRpcCache = new Map();
 // Checkpoint RPC 短期缓存：key = convId -> { ts, checkpointSteps }
@@ -613,7 +615,8 @@ function getFileStamp(path) {
 async function getSessionDailyBuckets(convId, logsDir) {
   const fullPath = join(logsDir, 'transcript_full.jsonl');
   const compactPath = join(logsDir, 'transcript.jsonl');
-  const transcriptPath = existsSync(fullPath) ? fullPath : compactPath;
+  // 每日汇总仅需步骤时间戳、模型与 token，优先读轻量 transcript.jsonl 避免大文件卡顿
+  const transcriptPath = existsSync(compactPath) ? compactPath : fullPath;
   const timingPath = join(logsDir, 'run_telemetry.jsonl');
 
   const trStamp = getFileStamp(transcriptPath);
@@ -628,9 +631,9 @@ async function getSessionDailyBuckets(convId, logsDir) {
     cached.trSize === trStamp.size &&
     cached.tmMtime === tmStamp.mtimeMs &&
     cached.tmSize === tmStamp.size &&
-    cached.modelMapVersion === modelMapVersion
+    (!cached.hasCheckpointRow || cached.modelMapVersion === modelMapVersion)
   ) {
-    return cached.buckets;
+    return { buckets: cached.buckets, stampKey: `${trStamp.mtimeMs}:${trStamp.size}:${tmStamp.mtimeMs}:${tmStamp.size}` };
   }
 
   const transcriptRows = readJsonl(transcriptPath);
@@ -647,10 +650,11 @@ async function getSessionDailyBuckets(convId, logsDir) {
     trSize: trStamp.size,
     tmMtime: tmStamp.mtimeMs,
     tmSize: tmStamp.size,
+    hasCheckpointRow,
     modelMapVersion,
     buckets,
   });
-  return buckets;
+  return { buckets, stampKey: `${trStamp.mtimeMs}:${trStamp.size}:${tmStamp.mtimeMs}:${tmStamp.size}` };
 }
 
 function finalizeMetrics(acc, sessionCount) {
@@ -679,6 +683,14 @@ function finalizeMetrics(acc, sessionCount) {
 }
 
 async function computeDailySummary(targetDate) {
+  const today = toLocalDateKey(new Date().toISOString());
+  const cachedSummary = dailySummaryCache.get(targetDate);
+  // 历史日期命中短期缓存直接返回，今日数据保留 1.5s 缓存避免重复聚合
+  const ttlMs = targetDate < today ? 60_000 : 1500;
+  if (cachedSummary && Date.now() - cachedSummary.ts < ttlMs) {
+    return cachedSummary.data;
+  }
+
   const allDirs = listAllConversationLogsDirs();
   const availableDatesSet = new Set();
 
@@ -696,15 +708,18 @@ async function computeDailySummary(targetDate) {
   const sessionIdsForDate = new Set();
   const modelMap = new Map(); // model -> { acc, sessionIds: Set }
 
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = 16;
   const bucketResults = [];
   for (let i = 0; i < allDirs.length; i += BATCH_SIZE) {
     const batch = allDirs.slice(i, i + BATCH_SIZE);
     const resolved = await Promise.all(
-      batch.map(async ({ convId, logsDir }) => ({
-        convId,
-        buckets: await getSessionDailyBuckets(convId, logsDir),
-      })),
+      batch.map(async ({ convId, logsDir }) => {
+        const res = await getSessionDailyBuckets(convId, logsDir);
+        return {
+          convId,
+          buckets: res ? res.buckets : null,
+        };
+      }),
     );
     bucketResults.push(...resolved);
   }
@@ -781,12 +796,14 @@ async function computeDailySummary(targetDate) {
     });
 
   const availableDates = Array.from(availableDatesSet).sort().reverse();
-  return {
+  const result = {
     date: targetDate,
     availableDates,
     summary: finalizeMetrics(totalAcc, sessionIdsForDate.size),
     models,
   };
+  dailySummaryCache.set(targetDate, { ts: Date.now(), data: result });
+  return result;
 }
 
 function detectSystemLang() {
@@ -910,7 +927,8 @@ app.api('/api/telemetry', async (data) => {
 
 app.api('/api/daily', async (data) => {
   const today = toLocalDateKey(new Date().toISOString());
-  const date = typeof data.date === 'string' && DATE_RE.test(data.date) ? data.date : today;
+  let date = typeof data.date === 'string' && DATE_RE.test(data.date) ? data.date : today;
+  if (date > today) date = today;
   return await computeDailySummary(date);
 }, 'GET');
 
