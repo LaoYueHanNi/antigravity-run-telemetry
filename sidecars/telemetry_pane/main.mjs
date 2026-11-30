@@ -682,19 +682,8 @@ function finalizeMetrics(acc, sessionCount) {
   };
 }
 
-async function computeDailySummary(targetDate) {
-  const today = toLocalDateKey(new Date().toISOString());
-  const cachedSummary = dailySummaryCache.get(targetDate);
-  // 历史日期命中短期缓存直接返回，今日数据保留 1.5s 缓存避免重复聚合
-  const ttlMs = targetDate < today ? 60_000 : 1500;
-  if (cachedSummary && Date.now() - cachedSummary.ts < ttlMs) {
-    return cachedSummary.data;
-  }
-
-  const allDirs = listAllConversationLogsDirs();
-  const availableDatesSet = new Set();
-
-  const totalAcc = {
+function createDailyAcc() {
+  return {
     stepCount: 0,
     timedSteps: 0,
     timedMs: 0,
@@ -705,7 +694,117 @@ async function computeDailySummary(targetDate) {
     costUsd: 0,
     hasPricedStep: false,
   };
-  const sessionIdsForDate = new Set();
+}
+
+function mergeMetricInto(target, src) {
+  target.stepCount += src.stepCount || 0;
+  target.timedSteps += src.timedSteps || 0;
+  target.timedMs += src.timedMs || 0;
+  target.timedOutputTokens += src.timedOutputTokens || 0;
+  target.inputTokens += src.inputTokens || 0;
+  target.outputTokens += src.outputTokens || 0;
+  target.cacheReadTokens += src.cacheReadTokens || 0;
+  if (src.hasPricedStep) {
+    target.costUsd += src.costUsd || 0;
+    target.hasPricedStep = true;
+  }
+}
+
+function enumerateDateRange(startDate, endDate) {
+  const [sy, sm, sd] = startDate.split('-').map(Number);
+  const [ey, em, ed] = endDate.split('-').map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const endUtc = Date.UTC(ey, em - 1, ed);
+  const diffDays = Math.min(1825, Math.max(0, Math.round((endUtc - startUtc) / 86_400_000)));
+  const dates = [];
+  for (let i = 0; i <= diffDays; i++) {
+    const dt = new Date(startUtc + i * 86_400_000);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dt.getUTCDate()).padStart(2, '0');
+    dates.push(`${y}-${m}-${d}`);
+  }
+  return dates;
+}
+
+function buildTrendBucketsSkeleton(dateList) {
+  const days = dateList.length;
+  const buckets = [];
+  const lookup = new Map(); // dateKey -> { granularity, mapFn }
+
+  if (days <= 3) {
+    const slotSize2h = days === 1 ? 1 : days === 2 ? 2 : 3;
+    const hourStep = slotSize2h * 2;
+    const slotsPerDay = 24 / hourStep;
+    const granularity = `${hourStep}h`;
+
+    for (let di = 0; di < days; di++) {
+      const dateStr = dateList[di];
+      const mmdd = dateStr.slice(5).replace('-', '/');
+      const daySlots = [];
+      for (let si = 0; si < slotsPerDay; si++) {
+        const startH = si * hourStep;
+        const endH = startH + hourStep;
+        const startStr = `${String(startH).padStart(2, '0')}:00`;
+        const endStr = `${String(endH).padStart(2, '0')}:00`;
+        const label = days === 1 ? startStr : (si === 0 ? `${mmdd} ${String(startH).padStart(2, '0')}h` : `${String(startH).padStart(2, '0')}h`);
+        const b = {
+          key: `${dateStr}#${si}`,
+          label,
+          tooltipLabel: days === 1 ? `${startStr}-${endStr}` : `${mmdd} ${startStr}-${endStr}`,
+          acc: createDailyAcc(),
+          sessionIds: new Set(),
+        };
+        buckets.push(b);
+        daySlots.push(b);
+      }
+      lookup.set(dateStr, { slotSize2h, daySlots });
+    }
+    return { granularity, buckets, lookup, mode: 'subday' };
+  }
+
+  const groupDays = days > 210 ? 30 : (days > 28 ? 7 : 1);
+  const granularity = `${groupDays}d`;
+  for (let i = 0; i < days; i += groupDays) {
+    const slice = dateList.slice(i, i + groupDays);
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    const fmtShort = (s) => (days > 210 ? s.slice(2).replaceAll('-', '/') : s.slice(5).replace('-', '/'));
+    const label = fmtShort(first);
+    const tooltipLabel = first === last ? first : `${first} ~ ${last}`;
+    const b = {
+      key: `${first}..${last}`,
+      label,
+      tooltipLabel,
+      acc: createDailyAcc(),
+      sessionIds: new Set(),
+    };
+    buckets.push(b);
+    for (const d of slice) {
+      lookup.set(d, b);
+    }
+  }
+  return { granularity, buckets, lookup, mode: 'multiday' };
+}
+
+async function computeDailySummary(startDate, endDate) {
+  const today = toLocalDateKey(new Date().toISOString());
+  const cacheKey = `${startDate}..${endDate}`;
+  const cachedSummary = dailySummaryCache.get(cacheKey);
+  // 历史范围命中短期缓存直接返回，包含今日时保留 1.5s 缓存避免重复聚合
+  const ttlMs = endDate < today ? 60_000 : 1500;
+  if (cachedSummary && Date.now() - cachedSummary.ts < ttlMs) {
+    return cachedSummary.data;
+  }
+
+  const dateList = enumerateDateRange(startDate, endDate);
+  const trendPlan = buildTrendBucketsSkeleton(dateList);
+
+  const allDirs = listAllConversationLogsDirs();
+  const availableDatesSet = new Set();
+
+  const totalAcc = createDailyAcc();
+  const sessionIdsForRange = new Set();
   const modelMap = new Map(); // model -> { acc, sessionIds: Set }
 
   const BATCH_SIZE = 16;
@@ -731,53 +830,50 @@ async function computeDailySummary(targetDate) {
       availableDatesSet.add(d);
     }
 
-    const dayModels = buckets[targetDate];
-    if (!dayModels) continue;
+    for (const dateKey of dateList) {
+      const dayBucket = buckets[dateKey];
+      if (!dayBucket) continue;
+      const dayModels = dayBucket.models || dayBucket;
+      const daySlots2h = dayBucket.slots2h || null;
 
-    sessionIdsForDate.add(convId);
-    for (const [model, m] of Object.entries(dayModels)) {
-      totalAcc.stepCount += m.stepCount;
-      totalAcc.timedSteps += m.timedSteps;
-      totalAcc.timedMs += m.timedMs;
-      totalAcc.timedOutputTokens += m.timedOutputTokens;
-      totalAcc.inputTokens += m.inputTokens;
-      totalAcc.outputTokens += m.outputTokens;
-      totalAcc.cacheReadTokens += m.cacheReadTokens;
-      if (m.hasPricedStep) {
-        totalAcc.costUsd += m.costUsd;
-        totalAcc.hasPricedStep = true;
+      sessionIdsForRange.add(convId);
+      for (const [model, m] of Object.entries(dayModels)) {
+        mergeMetricInto(totalAcc, m);
+
+        if (!modelMap.has(model)) {
+          modelMap.set(model, {
+            acc: createDailyAcc(),
+            sessionIds: new Set(),
+            thinkingLevels: new Set(),
+          });
+        }
+        const entry = modelMap.get(model);
+        entry.sessionIds.add(convId);
+        for (const lv of (m.thinkingLevels || [])) entry.thinkingLevels.add(lv);
+        mergeMetricInto(entry.acc, m);
       }
 
-      if (!modelMap.has(model)) {
-        modelMap.set(model, {
-          acc: {
-            stepCount: 0,
-            timedSteps: 0,
-            timedMs: 0,
-            timedOutputTokens: 0,
-            inputTokens: 0,
-            outputTokens: 0,
-            cacheReadTokens: 0,
-            costUsd: 0,
-            hasPricedStep: false,
-          },
-          sessionIds: new Set(),
-          thinkingLevels: new Set(),
-        });
-      }
-      const entry = modelMap.get(model);
-      entry.sessionIds.add(convId);
-      for (const lv of (m.thinkingLevels || [])) entry.thinkingLevels.add(lv);
-      entry.acc.stepCount += m.stepCount;
-      entry.acc.timedSteps += m.timedSteps;
-      entry.acc.timedMs += m.timedMs;
-      entry.acc.timedOutputTokens += m.timedOutputTokens;
-      entry.acc.inputTokens += m.inputTokens;
-      entry.acc.outputTokens += m.outputTokens;
-      entry.acc.cacheReadTokens += m.cacheReadTokens;
-      if (m.hasPricedStep) {
-        entry.acc.costUsd += m.costUsd;
-        entry.acc.hasPricedStep = true;
+      if (trendPlan.mode === 'subday') {
+        const plan = trendPlan.lookup.get(dateKey);
+        if (plan && daySlots2h) {
+          for (const [slotStr, sAcc] of Object.entries(daySlots2h)) {
+            const slotIdx = Number(slotStr);
+            const targetIdx = Math.floor(slotIdx / plan.slotSize2h);
+            const targetBucket = plan.daySlots[targetIdx];
+            if (targetBucket) {
+              targetBucket.sessionIds.add(convId);
+              mergeMetricInto(targetBucket.acc, sAcc);
+            }
+          }
+        }
+      } else {
+        const targetBucket = trendPlan.lookup.get(dateKey);
+        if (targetBucket) {
+          targetBucket.sessionIds.add(convId);
+          for (const m of Object.values(dayModels)) {
+            mergeMetricInto(targetBucket.acc, m);
+          }
+        }
       }
     }
   }
@@ -795,14 +891,26 @@ async function computeDailySummary(targetDate) {
       return b.totalTokens - a.totalTokens;
     });
 
+  const trendBuckets = trendPlan.buckets.map((b) => ({
+    key: b.key,
+    label: b.label,
+    tooltipLabel: b.tooltipLabel,
+    ...finalizeMetrics(b.acc, b.sessionIds.size),
+  }));
+
   const availableDates = Array.from(availableDatesSet).sort().reverse();
   const result = {
-    date: targetDate,
+    date: endDate,
+    startDate,
+    endDate,
+    days: dateList.length,
     availableDates,
-    summary: finalizeMetrics(totalAcc, sessionIdsForDate.size),
+    summary: finalizeMetrics(totalAcc, sessionIdsForRange.size),
     models,
+    trendGranularity: trendPlan.granularity,
+    trendBuckets,
   };
-  dailySummaryCache.set(targetDate, { ts: Date.now(), data: result });
+  dailySummaryCache.set(cacheKey, { ts: Date.now(), data: result });
   return result;
 }
 
@@ -927,9 +1035,15 @@ app.api('/api/telemetry', async (data) => {
 
 app.api('/api/daily', async (data) => {
   const today = toLocalDateKey(new Date().toISOString());
-  let date = typeof data.date === 'string' && DATE_RE.test(data.date) ? data.date : today;
-  if (date > today) date = today;
-  return await computeDailySummary(date);
+  const rawStart = typeof data.startDate === 'string' && DATE_RE.test(data.startDate)
+    ? data.startDate
+    : (typeof data.date === 'string' && DATE_RE.test(data.date) ? data.date : today);
+  const rawEnd = typeof data.endDate === 'string' && DATE_RE.test(data.endDate)
+    ? data.endDate
+    : rawStart;
+  const endDate = rawEnd > today ? today : rawEnd;
+  const startDate = rawStart > endDate ? endDate : rawStart;
+  return await computeDailySummary(startDate, endDate);
 }, 'GET');
 
 app.page('/context.html', () => serveHtml('context.html'));

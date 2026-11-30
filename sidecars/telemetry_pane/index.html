@@ -127,8 +127,91 @@
 
     .date-bar {
       display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .date-range-row {
+      display: flex;
       align-items: center;
       gap: 6px;
+    }
+    .date-sep {
+      font-size: 12px;
+      color: var(--rt-muted);
+      flex-shrink: 0;
+    }
+    .date-presets {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .date-presets .date-btn {
+      padding: 4px 9px;
+      font-size: 11px;
+    }
+    .date-btn.active {
+      background: var(--rt-surface-hover);
+      border-color: var(--rt-muted);
+      font-weight: 600;
+    }
+    .trend-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .trend-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .trend-title-wrap .section-title {
+      margin-bottom: 0;
+    }
+    .trend-gran {
+      font-family: var(--rt-mono);
+      font-size: 10px;
+      color: var(--rt-muted);
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--rt-border);
+      white-space: nowrap;
+    }
+    .trend-select {
+      background: var(--rt-surface);
+      color: var(--rt-text);
+      border: 1px solid var(--rt-border);
+      border-radius: 7px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-family: var(--rt-sans);
+      outline: none;
+      max-width: 145px;
+    }
+    .trend-readout {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--rt-mono);
+      font-size: 11px;
+      color: var(--rt-muted);
+      min-height: 16px;
+      margin-bottom: 4px;
+    }
+    .trend-svg {
+      width: 100%;
+      height: 146px;
+      display: block;
+      overflow: visible;
+    }
+    .trend-bar {
+      transition: opacity 0.12s ease;
+      cursor: pointer;
+    }
+    .trend-bar:hover, .trend-bar.active {
+      opacity: 0.95 !important;
     }
     .date-input {
       flex: 1;
@@ -753,6 +836,17 @@
         prevDay: '前一天',
         nextDay: '后一天',
         today: '今天',
+        preset3d: '3 天',
+        preset7d: '7 天',
+        preset30d: '30 天',
+        trendTitle: '指标趋势',
+        trendPeak: '峰值 {val}',
+        gran_2h: '2小时',
+        gran_4h: '4小时',
+        gran_6h: '6小时',
+        gran_1d: '按天',
+        gran_7d: '7天',
+        gran_30d: '30天',
       },
       en: {
         loading: 'Loading run telemetry…',
@@ -799,6 +893,17 @@
         prevDay: 'Previous day',
         nextDay: 'Next day',
         today: 'Today',
+        preset3d: '3D',
+        preset7d: '7D',
+        preset30d: '30D',
+        trendTitle: 'Metric Trend',
+        trendPeak: 'Peak {val}',
+        gran_2h: '2h',
+        gran_4h: '4h',
+        gran_6h: '6h',
+        gran_1d: '1d',
+        gran_7d: '7d',
+        gran_30d: '30d',
       },
     };
 
@@ -820,8 +925,11 @@
     let lastSessionData = null;
     const cardToggleState = new Map();
     let lastHash = '';
-    let selectedDate = todayDateStr();
+    let dailyStartDate = todayDateStr();
+    let dailyEndDate = todayDateStr();
     let lastDailyHash = '';
+    let lastDailyData = null;
+    let dailyTrendMetric = 'costUsd';
     const dailyClientCache = new Map();
     let dailyAbortCtrl = null;
 
@@ -1347,12 +1455,174 @@
       syncUnifiedWrap();
     }
 
+    function formatTrendMetricVal(metric, val) {
+      if (val === null || val === undefined || Number.isNaN(val)) return '—';
+      if (metric === 'avgLatencyMs') return fmtMsPlain(val);
+      if (metric === 'effectiveTps') return `${val} tok/s`;
+      if (metric === 'sessionCount') return t('sessUnit') ? `${fmtNum(val)} ${t('sessUnit')}` : fmtNum(val);
+      if (metric === 'stepCount') return `${fmtNum(val)} ${t('reqUnit')}`;
+      if (metric === 'costUsd') return fmtCost(val);
+      if (metric === 'cacheHitRate') return `${val}%`;
+      return String(val);
+    }
+
+    function renderDailyTrendCardHtml(data) {
+      const buckets = Array.isArray(data?.trendBuckets) ? data.trendBuckets : [];
+      if (buckets.length === 0) return '';
+
+      const metricOptions = [
+        { key: 'avgLatencyMs', label: t('avgLatency'), color: 'var(--rt-c-out)' },
+        { key: 'effectiveTps', label: t('effectiveSpeed'), color: 'var(--rt-c-out)' },
+        { key: 'sessionCount', label: t('sessionCount'), color: 'var(--rt-c-in)' },
+        { key: 'stepCount', label: t('requestCount'), color: 'var(--rt-c-in)' },
+        { key: 'costUsd', label: t('estCost'), color: 'var(--rt-c-cache)' },
+        { key: 'cacheHitRate', label: t('cacheHitRate'), color: 'var(--rt-c-in)' },
+      ];
+      const activeOpt = metricOptions.find((o) => o.key === dailyTrendMetric) || metricOptions[4];
+      const vals = buckets.map((b) => {
+        const raw = b[activeOpt.key];
+        return (raw === null || raw === undefined || Number.isNaN(Number(raw))) ? 0 : Number(raw);
+      });
+      const maxVal = activeOpt.key === 'cacheHitRate'
+        ? 100
+        : Math.max(0, ...vals);
+      const safeMax = maxVal > 0 ? maxVal : 1;
+
+      const W = 360;
+      const H = 146;
+      const padL = 6;
+      const padR = 6;
+      const padT = 10;
+      const padB = 22;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const n = buckets.length;
+      const stepW = plotW / Math.max(1, n);
+      const barW = Math.max(3, Math.min(24, stepW * 0.58));
+
+      const pts = [];
+      const barsHtml = buckets.map((b, i) => {
+        const v = vals[i];
+        const ratio = Math.max(0, Math.min(1, v / safeMax));
+        const bh = v > 0 ? Math.max(2, ratio * plotH) : 0;
+        const cx = padL + stepW * (i + 0.5);
+        const bx = cx - barW / 2;
+        const by = padT + plotH - bh;
+        const py = padT + plotH - ratio * plotH;
+        pts.push({ x: cx, y: py, b, val: b[activeOpt.key] });
+        const tip = `${b.tooltipLabel}: ${formatTrendMetricVal(activeOpt.key, b[activeOpt.key])}`;
+        return `
+          <rect class="trend-bar" data-idx="${i}" x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${activeOpt.color}" opacity="0.34">
+            <title>${escapeHtml(tip)}</title>
+          </rect>
+        `;
+      }).join('');
+
+      let linePath = '';
+      if (pts.length === 1) {
+        linePath = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+      } else if (pts.length > 1) {
+        linePath = pts.map((p, idx) => {
+          if (idx === 0) return `M ${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
+          const prev = pts[idx - 1];
+          const mx = ((prev.x + p.x) / 2).toFixed(1);
+          return `C ${mx} ${prev.y.toFixed(1)}, ${mx} ${p.y.toFixed(1)}, ${p.x.toFixed(1)} ${p.y.toFixed(1)}`;
+        }).join(' ');
+      }
+
+      const dotsHtml = pts.map((p, i) => {
+        const rawV = p.val;
+        const hasVal = rawV !== null && rawV !== undefined && Number(rawV) > 0;
+        const tip = `${p.b.tooltipLabel}: ${formatTrendMetricVal(activeOpt.key, rawV)}`;
+        return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${hasVal ? '2.6' : '1.6'}" fill="${activeOpt.color}" opacity="${hasVal ? '0.95' : '0.35'}"><title>${escapeHtml(tip)}</title></circle>`;
+      }).join('');
+
+      const maxTickCount = 5;
+      const tickStep = Math.max(1, Math.ceil((n - 1) / Math.max(1, maxTickCount - 1)));
+      const xLabelsHtml = pts.map((p, i) => {
+        if (i !== 0 && i !== n - 1 && i % tickStep !== 0) return '';
+        const anchor = i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle');
+        return `<text x="${p.x.toFixed(1)}" y="${H - 5}" text-anchor="${anchor}" font-size="9.5" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(p.b.label)}</text>`;
+      }).join('');
+
+      const granKey = `gran_${data.trendGranularity || '1d'}`;
+      const granLabel = t(granKey);
+      const peakStr = maxVal > 0 ? t('trendPeak', { val: formatTrendMetricVal(activeOpt.key, activeOpt.key === 'cacheHitRate' ? Math.max(...vals) : maxVal) }) : '—';
+
+      return `
+        <div class="card" id="daily-trend-card">
+          <div class="trend-head">
+            <div class="trend-title-wrap">
+              <div class="section-title">${escapeHtml(t('trendTitle'))}</div>
+              <span class="trend-gran">${escapeHtml(granLabel)}</span>
+            </div>
+            <select id="trend-metric-select" class="trend-select">
+              ${metricOptions.map((o) => `<option value="${o.key}" ${o.key === activeOpt.key ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="trend-readout">
+            <span id="trend-hover-label">${escapeHtml(peakStr)}</span>
+            <span id="trend-hover-val"></span>
+          </div>
+          <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+            <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--rt-border)" stroke-dasharray="2,3" stroke-width="1" />
+            <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--rt-border)" stroke-dasharray="2,3" stroke-width="1" />
+            <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--rt-border)" stroke-width="1" />
+            ${barsHtml}
+            ${linePath ? `<path d="${linePath}" fill="none" stroke="${activeOpt.color}" stroke-width="2" stroke-linecap="round" />` : ''}
+            ${dotsHtml}
+            ${xLabelsHtml}
+          </svg>
+        </div>
+      `;
+    }
+
+    function bindDailyTrendEvents(data) {
+      const sel = document.getElementById('trend-metric-select');
+      if (sel) {
+        sel.addEventListener('change', (e) => {
+          dailyTrendMetric = e.target.value;
+          const card = document.getElementById('daily-trend-card');
+          if (card && lastDailyData) {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = renderDailyTrendCardHtml(lastDailyData);
+            const nextCard = tmp.firstElementChild;
+            if (nextCard) {
+              card.replaceWith(nextCard);
+              bindDailyTrendEvents(lastDailyData);
+            }
+          }
+        });
+      }
+      const buckets = Array.isArray(data?.trendBuckets) ? data.trendBuckets : [];
+      const hoverLabelEl = document.getElementById('trend-hover-label');
+      const hoverValEl = document.getElementById('trend-hover-val');
+      const defaultPeakText = hoverLabelEl ? hoverLabelEl.textContent : '';
+      document.querySelectorAll('.trend-bar').forEach((bar) => {
+        bar.addEventListener('mouseenter', () => {
+          const idx = Number(bar.getAttribute('data-idx'));
+          const b = buckets[idx];
+          if (!b) return;
+          bar.classList.add('active');
+          if (hoverLabelEl) hoverLabelEl.textContent = b.tooltipLabel;
+          if (hoverValEl) hoverValEl.textContent = formatTrendMetricVal(dailyTrendMetric, b[dailyTrendMetric]);
+        });
+        bar.addEventListener('mouseleave', () => {
+          bar.classList.remove('active');
+          if (hoverLabelEl) hoverLabelEl.textContent = defaultPeakText;
+          if (hoverValEl) hoverValEl.textContent = '';
+        });
+      });
+    }
+
     function renderDaily(data) {
+      lastDailyData = data;
       const s = data?.summary || { stepCount: 0, sessionCount: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitRate: 0, avgLatencyMs: null, effectiveTps: null, costUsd: null };
       const models = data?.models || [];
+      const rangeLabel = dailyStartDate === dailyEndDate ? dailyEndDate : `${dailyStartDate} ~ ${dailyEndDate}`;
 
       const modelsHtml = models.length === 0
-        ? `<div class="empty">${escapeHtml(t('noDailyCalls', { date: selectedDate }))}</div>`
+        ? `<div class="empty">${escapeHtml(t('noDailyCalls', { date: rangeLabel }))}</div>`
         : `
           <div class="card steps-card">
             <div class="run-block-head">
@@ -1404,58 +1674,94 @@
         `;
 
       const today = todayDateStr();
-      selectedDate = clampDateToToday(selectedDate);
-      const isToday = selectedDate >= today;
+      dailyEndDate = clampDateToToday(dailyEndDate);
+      dailyStartDate = clampDateToToday(dailyStartDate);
+      if (dailyStartDate > dailyEndDate) dailyStartDate = dailyEndDate;
+      const isAtToday = dailyEndDate >= today;
+      const isPreset1d = dailyStartDate === today && dailyEndDate === today;
+      const isPreset3d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -2);
+      const isPreset7d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -6);
+      const isPreset30d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -29);
 
       $app.innerHTML = `
         ${renderNavBarHtml()}
 
         <div class="date-bar">
-          <button type="button" id="date-prev" class="date-btn" title="${escapeHtml(t('prevDay'))}">‹</button>
-          <input type="date" id="date-picker" class="date-input" value="${escapeHtml(selectedDate)}" max="${escapeHtml(today)}">
-          <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}" ${isToday ? 'disabled' : ''}>›</button>
-          <button type="button" id="date-today" class="date-btn">${escapeHtml(t('today'))}</button>
+          <div class="date-range-row">
+            <input type="date" id="date-start" class="date-input" value="${escapeHtml(dailyStartDate)}" max="${escapeHtml(dailyEndDate)}">
+            <span class="date-sep">~</span>
+            <input type="date" id="date-end" class="date-input" value="${escapeHtml(dailyEndDate)}" min="${escapeHtml(dailyStartDate)}" max="${escapeHtml(today)}">
+          </div>
+          <div class="date-presets">
+            <button type="button" id="date-prev" class="date-btn" title="${escapeHtml(t('prevDay'))}">‹</button>
+            <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}" ${isAtToday ? 'disabled' : ''}>›</button>
+            <button type="button" id="date-today" class="date-btn ${isPreset1d ? 'active' : ''}">${escapeHtml(t('today'))}</button>
+            <button type="button" id="date-3d" class="date-btn ${isPreset3d ? 'active' : ''}">${escapeHtml(t('preset3d'))}</button>
+            <button type="button" id="date-7d" class="date-btn ${isPreset7d ? 'active' : ''}">${escapeHtml(t('preset7d'))}</button>
+            <button type="button" id="date-30d" class="date-btn ${isPreset30d ? 'active' : ''}">${escapeHtml(t('preset30d'))}</button>
+          </div>
         </div>
 
         ${renderKpiAndTokenHtml(s, { kpiMode: 'daily' })}
 
+        ${renderDailyTrendCardHtml(data)}
+
         ${modelsHtml}
       `;
 
-      const switchDailyDate = (nextDate) => {
-        const clamped = clampDateToToday(nextDate);
-        selectedDate = clamped;
-        const p = document.getElementById('date-picker');
-        if (p) p.value = clamped;
+      const switchDailyRange = (nextStart, nextEnd) => {
+        const curToday = todayDateStr();
+        let e = clampDateToToday(nextEnd);
+        let st = clampDateToToday(nextStart);
+        if (st > e) st = e;
+        dailyStartDate = st;
+        dailyEndDate = e;
+        const ps = document.getElementById('date-start');
+        const pe = document.getElementById('date-end');
+        if (ps) { ps.value = st; ps.max = e; }
+        if (pe) { pe.value = e; pe.min = st; pe.max = curToday; }
         const nextBtn = document.getElementById('date-next');
-        if (nextBtn) nextBtn.disabled = clamped >= todayDateStr();
+        if (nextBtn) nextBtn.disabled = e >= curToday;
+        const cacheKey = `${st}..${e}`;
         lastDailyHash = '';
-        if (dailyClientCache.has(clamped)) {
-          const cached = dailyClientCache.get(clamped);
-          lastDailyHash = `${cached.date}:${cached.summary?.stepCount || 0}:${cached.summary?.totalTokens || 0}:${cached.models?.length || 0}`;
+        if (dailyClientCache.has(cacheKey)) {
+          const cached = dailyClientCache.get(cacheKey);
+          lastDailyHash = `${cached.startDate}..${cached.endDate}:${cached.summary?.stepCount || 0}:${cached.summary?.totalTokens || 0}:${cached.models?.length || 0}`;
           renderDaily(cached);
         }
         pollDaily();
       };
 
       bindNavBar();
-      const picker = document.getElementById('date-picker');
-      if (picker) {
-        picker.addEventListener('change', (e) => {
-          if (e.target.value) {
-            switchDailyDate(e.target.value);
-          }
-        });
-      }
+      bindDailyTrendEvents(data);
+      document.getElementById('date-start')?.addEventListener('change', (e) => {
+        if (e.target.value) switchDailyRange(e.target.value, dailyEndDate);
+      });
+      document.getElementById('date-end')?.addEventListener('change', (e) => {
+        if (e.target.value) switchDailyRange(dailyStartDate, e.target.value);
+      });
       document.getElementById('date-prev')?.addEventListener('click', () => {
-        switchDailyDate(shiftDateStr(selectedDate, -1));
+        switchDailyRange(shiftDateStr(dailyStartDate, -1), shiftDateStr(dailyEndDate, -1));
       });
       document.getElementById('date-next')?.addEventListener('click', () => {
-        if (selectedDate >= todayDateStr()) return;
-        switchDailyDate(shiftDateStr(selectedDate, 1));
+        if (dailyEndDate >= todayDateStr()) return;
+        switchDailyRange(shiftDateStr(dailyStartDate, 1), shiftDateStr(dailyEndDate, 1));
       });
       document.getElementById('date-today')?.addEventListener('click', () => {
-        switchDailyDate(todayDateStr());
+        const td = todayDateStr();
+        switchDailyRange(td, td);
+      });
+      document.getElementById('date-3d')?.addEventListener('click', () => {
+        const td = todayDateStr();
+        switchDailyRange(shiftDateStr(td, -2), td);
+      });
+      document.getElementById('date-7d')?.addEventListener('click', () => {
+        const td = todayDateStr();
+        switchDailyRange(shiftDateStr(td, -6), td);
+      });
+      document.getElementById('date-30d')?.addEventListener('click', () => {
+        const td = todayDateStr();
+        switchDailyRange(shiftDateStr(td, -29), td);
       });
       syncUnifiedWrap();
     }
@@ -1483,18 +1789,24 @@
 
     async function pollDaily() {
       if (activeTab !== 'daily') return;
-      const reqDate = clampDateToToday(selectedDate);
-      selectedDate = reqDate;
+      const reqEnd = clampDateToToday(dailyEndDate);
+      const reqStart = clampDateToToday(dailyStartDate) > reqEnd ? reqEnd : clampDateToToday(dailyStartDate);
+      dailyStartDate = reqStart;
+      dailyEndDate = reqEnd;
+      const cacheKey = `${reqStart}..${reqEnd}`;
       if (dailyAbortCtrl) {
         try { dailyAbortCtrl.abort(); } catch {}
       }
       dailyAbortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
       try {
-        const res = await fetch(`/api/daily?date=${encodeURIComponent(reqDate)}`, dailyAbortCtrl ? { signal: dailyAbortCtrl.signal } : undefined);
+        const res = await fetch(
+          `/api/daily?startDate=${encodeURIComponent(reqStart)}&endDate=${encodeURIComponent(reqEnd)}`,
+          dailyAbortCtrl ? { signal: dailyAbortCtrl.signal } : undefined,
+        );
         const data = await res.json();
-        if (activeTab !== 'daily' || reqDate !== selectedDate) return;
-        dailyClientCache.set(reqDate, data);
-        const hash = `${data.date}:${data.summary?.stepCount || 0}:${data.summary?.totalTokens || 0}:${data.models?.length || 0}`;
+        if (activeTab !== 'daily' || reqStart !== dailyStartDate || reqEnd !== dailyEndDate) return;
+        dailyClientCache.set(cacheKey, data);
+        const hash = `${data.startDate}..${data.endDate}:${data.summary?.stepCount || 0}:${data.summary?.totalTokens || 0}:${data.models?.length || 0}`;
         if (hash !== lastDailyHash) {
           lastDailyHash = hash;
           renderDaily(data);
@@ -1508,7 +1820,7 @@
     setInterval(() => {
       if (document.hidden) return;
       if (activeTab === 'session') pollSession();
-      else if (selectedDate === todayDateStr()) pollDaily();
+      else if (dailyEndDate >= todayDateStr()) pollDaily();
     }, 1500);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
