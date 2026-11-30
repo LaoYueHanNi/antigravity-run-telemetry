@@ -27,12 +27,18 @@ const ID_RE = /^[0-9a-f-]{8,}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(__dirname, '.data');
 const MODEL_MAP_PATH = join(DATA_DIR, 'antigravity-model-map.json');
+const DAILY_BUCKETS_CACHE_PATH = join(DATA_DIR, 'daily-buckets-v2.json');
 const MAX_TRAJECTORY_BYTES = 32 * 1024 * 1024;
 
 // 会话级增量缓存：key = logsDir -> { transcriptPath, trMtime, trSize, tmMtime, tmSize, hasCheckpointRow, modelMapVersion, buckets }
 const dailySessionCache = new Map();
-// 按日期汇总缓存：key = targetDate -> { ts, signature, data }
+let dailyCacheLoaded = false;
+let dailyBucketsInFlight = null;
+// 按日期汇总缓存：key = startDate..endDate -> { ts, data }
 const dailySummaryCache = new Map();
+// 并发去重锁：key = startDate..endDate -> Promise
+const inFlightDailyPromises = new Map();
+let inFlightWarmup = null;
 // ListConversations 短期缓存：key = parentConvId -> { ts, items }
 const childRpcCache = new Map();
 // Checkpoint RPC 短期缓存：key = convId -> { ts, checkpointSteps }
@@ -787,41 +793,102 @@ function buildTrendBucketsSkeleton(dateList) {
   return { granularity, buckets, lookup, mode: 'multiday' };
 }
 
+function loadDailySessionCacheFromDisk() {
+  if (dailyCacheLoaded) return;
+  dailyCacheLoaded = true;
+  if (!existsSync(DAILY_BUCKETS_CACHE_PATH)) return;
+  try {
+    const raw = JSON.parse(readFileSync(DAILY_BUCKETS_CACHE_PATH, 'utf-8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && typeof v === 'object' && v.buckets) {
+          dailySessionCache.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // 忽略损坏的每日缓存文件
+  }
+}
+
+function saveDailySessionCacheToDisk() {
+  try {
+    const out = {};
+    for (const [k, v] of dailySessionCache.entries()) {
+      out[k] = v;
+    }
+    writeJsonAtomic(DAILY_BUCKETS_CACHE_PATH, out);
+  } catch {
+    // 忽略磁盘缓存写入失败
+  }
+}
+
+async function ensureAllSessionBuckets() {
+  loadDailySessionCacheFromDisk();
+  if (dailyBucketsInFlight) return dailyBucketsInFlight;
+
+  dailyBucketsInFlight = (async () => {
+    const allDirs = listAllConversationLogsDirs();
+    const BATCH_SIZE = 16;
+    const bucketResults = [];
+    let updatedCount = 0;
+
+    for (let i = 0; i < allDirs.length; i += BATCH_SIZE) {
+      const batch = allDirs.slice(i, i + BATCH_SIZE);
+      const resolved = await Promise.all(
+        batch.map(async ({ convId, logsDir }) => {
+          const prev = dailySessionCache.get(logsDir);
+          const res = await getSessionDailyBuckets(convId, logsDir);
+          const cur = dailySessionCache.get(logsDir);
+          if (cur && cur !== prev) updatedCount += 1;
+          return {
+            convId,
+            buckets: res ? res.buckets : null,
+          };
+        }),
+      );
+      bucketResults.push(...resolved);
+    }
+
+    if (updatedCount > 0) {
+      saveDailySessionCacheToDisk();
+    }
+    return bucketResults;
+  })();
+
+  try {
+    return await dailyBucketsInFlight;
+  } finally {
+    dailyBucketsInFlight = null;
+  }
+}
+
 async function computeDailySummary(startDate, endDate) {
   const today = toLocalDateKey(new Date().toISOString());
   const cacheKey = `${startDate}..${endDate}`;
   const cachedSummary = dailySummaryCache.get(cacheKey);
-  // 历史范围命中短期缓存直接返回，包含今日时保留 1.5s 缓存避免重复聚合
-  const ttlMs = endDate < today ? 60_000 : 1500;
+  // 历史范围命中缓存直接返回，包含今日时保留 1.5s 缓存避免重复聚合
+  const ttlMs = endDate < today ? 300_000 : 1500;
   if (cachedSummary && Date.now() - cachedSummary.ts < ttlMs) {
     return cachedSummary.data;
   }
 
+  if (inFlightDailyPromises.has(cacheKey)) {
+    return await inFlightDailyPromises.get(cacheKey);
+  }
+
+  const job = (async () => {
+
   const dateList = enumerateDateRange(startDate, endDate);
   const trendPlan = buildTrendBucketsSkeleton(dateList);
 
-  const allDirs = listAllConversationLogsDirs();
   const availableDatesSet = new Set();
 
   const totalAcc = createDailyAcc();
   const sessionIdsForRange = new Set();
   const modelMap = new Map(); // model -> { acc, sessionIds: Set }
 
-  const BATCH_SIZE = 16;
-  const bucketResults = [];
-  for (let i = 0; i < allDirs.length; i += BATCH_SIZE) {
-    const batch = allDirs.slice(i, i + BATCH_SIZE);
-    const resolved = await Promise.all(
-      batch.map(async ({ convId, logsDir }) => {
-        const res = await getSessionDailyBuckets(convId, logsDir);
-        return {
-          convId,
-          buckets: res ? res.buckets : null,
-        };
-      }),
-    );
-    bucketResults.push(...resolved);
-  }
+  const bucketResults = await ensureAllSessionBuckets();
 
   for (const { convId, buckets } of bucketResults) {
     if (!buckets) continue;
@@ -912,6 +979,14 @@ async function computeDailySummary(startDate, endDate) {
   };
   dailySummaryCache.set(cacheKey, { ts: Date.now(), data: result });
   return result;
+  })();
+
+  inFlightDailyPromises.set(cacheKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightDailyPromises.delete(cacheKey);
+  }
 }
 
 function detectSystemLang() {
@@ -1033,6 +1108,20 @@ app.api('/api/telemetry', async (data) => {
   };
 }, 'GET');
 
+app.api('/api/daily/warmup', async () => {
+  const today = toLocalDateKey(new Date().toISOString());
+  if (inFlightWarmup) return await inFlightWarmup;
+  inFlightWarmup = (async () => {
+    const todayData = await computeDailySummary(today, today);
+    return { ok: true, todayData };
+  })();
+  try {
+    return await inFlightWarmup;
+  } finally {
+    inFlightWarmup = null;
+  }
+}, 'GET');
+
 app.api('/api/daily', async (data) => {
   const today = toLocalDateKey(new Date().toISOString());
   const rawStart = typeof data.startDate === 'string' && DATE_RE.test(data.startDate)
@@ -1044,6 +1133,12 @@ app.api('/api/daily', async (data) => {
   const endDate = rawEnd > today ? today : rawEnd;
   const startDate = rawStart > endDate ? endDate : rawStart;
   return await computeDailySummary(startDate, endDate);
+}, 'GET');
+
+app.api('/api/daily/warmup', async () => {
+  const today = toLocalDateKey(new Date().toISOString());
+  const todayData = await computeDailySummary(today, today);
+  return { ok: true, todayData };
 }, 'GET');
 
 app.page('/context.html', () => serveHtml('context.html'));
