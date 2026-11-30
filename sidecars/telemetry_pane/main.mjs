@@ -843,7 +843,11 @@ async function ensureAllSessionBuckets() {
           const prev = dailySessionCache.get(logsDir);
           const res = await getSessionDailyBuckets(convId, logsDir);
           const cur = dailySessionCache.get(logsDir);
-          if (cur && cur !== prev) updatedCount += 1;
+          if (cur && cur !== prev) {
+            updatedCount += 1;
+            for (const d of Object.keys(prev?.buckets || {})) dailyDayCache.delete(d);
+            for (const d of Object.keys(cur.buckets || {})) dailyDayCache.delete(d);
+          }
           return {
             convId,
             buckets: res ? res.buckets : null,
@@ -855,7 +859,6 @@ async function ensureAllSessionBuckets() {
 
     if (updatedCount > 0) {
       saveDailySessionCacheToDisk();
-      dailyDayCache.clear();
       dailySummaryCache.clear();
     }
     return bucketResults;
@@ -955,8 +958,14 @@ async function computeDailySummary(startDate, endDate) {
 
     if (missingDates.length > 0) {
       const bucketResults = await ensureAllSessionBuckets();
-      // 若包含今日或尚未建立全局可用日期，顺便同步刷新缺失日期的按天缓存
-      buildDayCacheEntries(missingDates, bucketResults, today);
+      const rebuildNow = Date.now();
+      const datesToBuild = dateList.filter((d) => {
+        const dc = dailyDayCache.get(d);
+        return !dc || (d >= today && rebuildNow - dc.ts >= 1500);
+      });
+      if (datesToBuild.length > 0) {
+        buildDayCacheEntries(datesToBuild, bucketResults, today);
+      }
     }
 
     const trendPlan = buildTrendBucketsSkeleton(dateList);
