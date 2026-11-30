@@ -36,6 +36,9 @@ let dailyCacheLoaded = false;
 let dailyBucketsInFlight = null;
 // 按日期汇总缓存：key = startDate..endDate -> { ts, data }
 const dailySummaryCache = new Map();
+// 按天粒度的可复用缓存：key = dateKey -> { ts, totalAcc, sessionIds, models, slots2h }
+const dailyDayCache = new Map();
+let cachedAvailableDates = [];
 // 并发去重锁：key = startDate..endDate -> Promise
 const inFlightDailyPromises = new Map();
 let inFlightWarmup = null;
@@ -852,6 +855,8 @@ async function ensureAllSessionBuckets() {
 
     if (updatedCount > 0) {
       saveDailySessionCacheToDisk();
+      dailyDayCache.clear();
+      dailySummaryCache.clear();
     }
     return bucketResults;
   })();
@@ -860,6 +865,66 @@ async function ensureAllSessionBuckets() {
     return await dailyBucketsInFlight;
   } finally {
     dailyBucketsInFlight = null;
+  }
+}
+
+function buildDayCacheEntries(dateKeys, bucketResults, today) {
+  const targetSet = new Set(dateKeys);
+  const perDay = new Map();
+  for (const d of dateKeys) {
+    perDay.set(d, {
+      ts: Date.now(),
+      totalAcc: createDailyAcc(),
+      sessionIds: new Set(),
+      models: new Map(),
+      slots2h: new Map(),
+    });
+  }
+  const availableDatesSet = new Set();
+
+  for (const { convId, buckets } of bucketResults) {
+    if (!buckets) continue;
+    for (const d of Object.keys(buckets)) {
+      availableDatesSet.add(d);
+      if (!targetSet.has(d)) continue;
+      const dayBucket = buckets[d];
+      const dayModels = dayBucket.models || dayBucket;
+      const daySlots2h = dayBucket.slots2h || null;
+      const entry = perDay.get(d);
+      entry.sessionIds.add(convId);
+
+      for (const [model, m] of Object.entries(dayModels)) {
+        mergeMetricInto(entry.totalAcc, m);
+        if (!entry.models.has(model)) {
+          entry.models.set(model, {
+            acc: createDailyAcc(),
+            sessionIds: new Set(),
+            thinkingLevels: new Set(),
+          });
+        }
+        const me = entry.models.get(model);
+        me.sessionIds.add(convId);
+        for (const lv of (m.thinkingLevels || [])) me.thinkingLevels.add(lv);
+        mergeMetricInto(me.acc, m);
+      }
+
+      if (daySlots2h) {
+        for (const [slotStr, sAcc] of Object.entries(daySlots2h)) {
+          const slotIdx = Number(slotStr);
+          if (!entry.slots2h.has(slotIdx)) {
+            entry.slots2h.set(slotIdx, { acc: createDailyAcc(), sessionIds: new Set() });
+          }
+          const se = entry.slots2h.get(slotIdx);
+          se.sessionIds.add(convId);
+          mergeMetricInto(se.acc, sAcc);
+        }
+      }
+    }
+  }
+
+  cachedAvailableDates = Array.from(availableDatesSet).sort().reverse();
+  for (const [d, entry] of perDay.entries()) {
+    dailyDayCache.set(d, entry);
   }
 }
 
@@ -878,35 +943,36 @@ async function computeDailySummary(startDate, endDate) {
   }
 
   const job = (async () => {
-
-  const dateList = enumerateDateRange(startDate, endDate);
-  const trendPlan = buildTrendBucketsSkeleton(dateList);
-
-  const availableDatesSet = new Set();
-
-  const totalAcc = createDailyAcc();
-  const sessionIdsForRange = new Set();
-  const modelMap = new Map(); // model -> { acc, sessionIds: Set }
-
-  const bucketResults = await ensureAllSessionBuckets();
-
-  for (const { convId, buckets } of bucketResults) {
-    if (!buckets) continue;
-
-    for (const d of Object.keys(buckets)) {
-      availableDatesSet.add(d);
+    const dateList = enumerateDateRange(startDate, endDate);
+    const now = Date.now();
+    const missingDates = [];
+    for (const d of dateList) {
+      const dc = dailyDayCache.get(d);
+      if (!dc || (d >= today && now - dc.ts >= 1500)) {
+        missingDates.push(d);
+      }
     }
 
+    if (missingDates.length > 0) {
+      const bucketResults = await ensureAllSessionBuckets();
+      // 若包含今日或尚未建立全局可用日期，顺便同步刷新缺失日期的按天缓存
+      buildDayCacheEntries(missingDates, bucketResults, today);
+    }
+
+    const trendPlan = buildTrendBucketsSkeleton(dateList);
+    const totalAcc = createDailyAcc();
+    const sessionIdsForRange = new Set();
+    const modelMap = new Map();
+
     for (const dateKey of dateList) {
-      const dayBucket = buckets[dateKey];
-      if (!dayBucket) continue;
-      const dayModels = dayBucket.models || dayBucket;
-      const daySlots2h = dayBucket.slots2h || null;
+      const dayEntry = dailyDayCache.get(dateKey);
+      if (!dayEntry) continue;
 
-      sessionIdsForRange.add(convId);
-      for (const [model, m] of Object.entries(dayModels)) {
-        mergeMetricInto(totalAcc, m);
-
+      mergeMetricInto(totalAcc, dayEntry.totalAcc);
+      for (const sid of dayEntry.sessionIds) {
+        sessionIdsForRange.add(sid);
+      }
+      for (const [model, me] of dayEntry.models.entries()) {
         if (!modelMap.has(model)) {
           modelMap.set(model, {
             acc: createDailyAcc(),
@@ -914,71 +980,68 @@ async function computeDailySummary(startDate, endDate) {
             thinkingLevels: new Set(),
           });
         }
-        const entry = modelMap.get(model);
-        entry.sessionIds.add(convId);
-        for (const lv of (m.thinkingLevels || [])) entry.thinkingLevels.add(lv);
-        mergeMetricInto(entry.acc, m);
+        const targetMe = modelMap.get(model);
+        mergeMetricInto(targetMe.acc, me.acc);
+        for (const sid of me.sessionIds) targetMe.sessionIds.add(sid);
+        for (const lv of me.thinkingLevels) targetMe.thinkingLevels.add(lv);
       }
 
       if (trendPlan.mode === 'subday') {
         const plan = trendPlan.lookup.get(dateKey);
-        if (plan && daySlots2h) {
-          for (const [slotStr, sAcc] of Object.entries(daySlots2h)) {
-            const slotIdx = Number(slotStr);
+        if (plan) {
+          for (const [slotIdx, se] of dayEntry.slots2h.entries()) {
             const targetIdx = Math.floor(slotIdx / plan.slotSize2h);
             const targetBucket = plan.daySlots[targetIdx];
             if (targetBucket) {
-              targetBucket.sessionIds.add(convId);
-              mergeMetricInto(targetBucket.acc, sAcc);
+              for (const sid of se.sessionIds) targetBucket.sessionIds.add(sid);
+              mergeMetricInto(targetBucket.acc, se.acc);
             }
           }
         }
       } else {
         const targetBucket = trendPlan.lookup.get(dateKey);
         if (targetBucket) {
-          targetBucket.sessionIds.add(convId);
-          for (const m of Object.values(dayModels)) {
-            mergeMetricInto(targetBucket.acc, m);
-          }
+          for (const sid of dayEntry.sessionIds) targetBucket.sessionIds.add(sid);
+          mergeMetricInto(targetBucket.acc, dayEntry.totalAcc);
         }
       }
     }
-  }
 
-  const models = Array.from(modelMap.entries())
-    .map(([model, { acc, sessionIds, thinkingLevels }]) => ({
-      model,
-      displayName: formatModelDisplayName(model),
-      thinkingLevels: Array.from(thinkingLevels),
-      ...finalizeMetrics(acc, sessionIds.size),
-    }))
-    .sort((a, b) => {
-      const costDiff = (b.costUsd ?? -1) - (a.costUsd ?? -1);
-      if (costDiff !== 0) return costDiff;
-      return b.totalTokens - a.totalTokens;
-    });
+    const models = Array.from(modelMap.entries())
+      .map(([model, { acc, sessionIds, thinkingLevels }]) => ({
+        model,
+        displayName: formatModelDisplayName(model),
+        thinkingLevels: Array.from(thinkingLevels),
+        ...finalizeMetrics(acc, sessionIds.size),
+      }))
+      .sort((a, b) => {
+        const costDiff = (b.costUsd ?? -1) - (a.costUsd ?? -1);
+        if (costDiff !== 0) return costDiff;
+        return b.totalTokens - a.totalTokens;
+      });
 
-  const trendBuckets = trendPlan.buckets.map((b) => ({
-    key: b.key,
-    label: b.label,
-    tooltipLabel: b.tooltipLabel,
-    ...finalizeMetrics(b.acc, b.sessionIds.size),
-  }));
+    const trendBuckets = trendPlan.buckets.map((b) => ({
+      key: b.key,
+      label: b.label,
+      tooltipLabel: b.tooltipLabel,
+      ...finalizeMetrics(b.acc, b.sessionIds.size),
+    }));
 
-  const availableDates = Array.from(availableDatesSet).sort().reverse();
-  const result = {
-    date: endDate,
-    startDate,
-    endDate,
-    days: dateList.length,
-    availableDates,
-    summary: finalizeMetrics(totalAcc, sessionIdsForRange.size),
-    models,
-    trendGranularity: trendPlan.granularity,
-    trendBuckets,
-  };
-  dailySummaryCache.set(cacheKey, { ts: Date.now(), data: result });
-  return result;
+    const availableDates = cachedAvailableDates;
+    const result = {
+      date: endDate,
+      startDate,
+      endDate,
+      days: dateList.length,
+      availableDates,
+      earliestDate: availableDates.length > 0 ? availableDates[availableDates.length - 1] : today,
+      summary: finalizeMetrics(totalAcc, sessionIdsForRange.size),
+      models,
+      trendGranularity: trendPlan.granularity,
+      trendBuckets,
+    };
+    dailySummaryCache.set(cacheKey, { ts: Date.now(), data: result });
+    return result;
   })();
 
   inFlightDailyPromises.set(cacheKey, job);
@@ -1112,6 +1175,13 @@ app.api('/api/daily/warmup', async () => {
   const today = toLocalDateKey(new Date().toISOString());
   if (inFlightWarmup) return await inFlightWarmup;
   inFlightWarmup = (async () => {
+    const bucketResults = await ensureAllSessionBuckets();
+    const allDates = new Set([today]);
+    for (const { buckets } of bucketResults) {
+      if (!buckets) continue;
+      for (const d of Object.keys(buckets)) allDates.add(d);
+    }
+    buildDayCacheEntries(Array.from(allDates), bucketResults, today);
     const todayData = await computeDailySummary(today, today);
     return { ok: true, todayData };
   })();
@@ -1133,12 +1203,6 @@ app.api('/api/daily', async (data) => {
   const endDate = rawEnd > today ? today : rawEnd;
   const startDate = rawStart > endDate ? endDate : rawStart;
   return await computeDailySummary(startDate, endDate);
-}, 'GET');
-
-app.api('/api/daily/warmup', async () => {
-  const today = toLocalDateKey(new Date().toISOString());
-  const todayData = await computeDailySummary(today, today);
-  return { ok: true, todayData };
 }, 'GET');
 
 app.page('/context.html', () => serveHtml('context.html'));

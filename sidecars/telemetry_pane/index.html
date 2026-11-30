@@ -133,10 +133,22 @@
     .date-range-row {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
+    }
+    .date-range-row .date-input {
+      padding: 4px 6px;
+      font-size: 11px;
+    }
+    .date-range-row .date-input::-webkit-calendar-picker-indicator {
+      margin-left: 0;
+      padding: 0;
+    }
+    .date-range-row .date-btn {
+      padding: 4px 8px;
+      font-size: 12px;
     }
     .date-sep {
-      font-size: 12px;
+      font-size: 11px;
       color: var(--rt-muted);
       flex-shrink: 0;
     }
@@ -144,6 +156,7 @@
       display: flex;
       align-items: center;
       gap: 6px;
+      flex-wrap: wrap;
     }
     .date-presets .date-btn {
       padding: 4px 9px;
@@ -839,6 +852,7 @@
         preset3d: '3 天',
         preset7d: '7 天',
         preset30d: '30 天',
+        presetAll: '全部',
         trendTitle: '指标趋势',
         trendPeak: '峰值 {val}',
         gran_2h: '2小时',
@@ -896,6 +910,7 @@
         preset3d: '3D',
         preset7d: '7D',
         preset30d: '30D',
+        presetAll: 'All',
         trendTitle: 'Metric Trend',
         trendPeak: 'Peak {val}',
         gran_2h: '2h',
@@ -1687,23 +1702,26 @@
       const isPreset3d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -2);
       const isPreset7d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -6);
       const isPreset30d = dailyEndDate === today && dailyStartDate === shiftDateStr(today, -29);
+      const earliestDate = data?.earliestDate || (Array.isArray(data?.availableDates) && data.availableDates.length > 0 ? data.availableDates[data.availableDates.length - 1] : today);
+      const isPresetAll = dailyEndDate === today && dailyStartDate === earliestDate && !isPreset1d && !isPreset3d && !isPreset7d && !isPreset30d;
 
       $app.innerHTML = `
         ${renderNavBarHtml()}
 
         <div class="date-bar">
           <div class="date-range-row">
+            <button type="button" id="date-prev" class="date-btn" title="${escapeHtml(t('prevDay'))}">‹</button>
             <input type="date" id="date-start" class="date-input" value="${escapeHtml(dailyStartDate)}" max="${escapeHtml(dailyEndDate)}">
             <span class="date-sep">~</span>
             <input type="date" id="date-end" class="date-input" value="${escapeHtml(dailyEndDate)}" min="${escapeHtml(dailyStartDate)}" max="${escapeHtml(today)}">
+            <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}" ${isAtToday ? 'disabled' : ''}>›</button>
           </div>
           <div class="date-presets">
-            <button type="button" id="date-prev" class="date-btn" title="${escapeHtml(t('prevDay'))}">‹</button>
-            <button type="button" id="date-next" class="date-btn" title="${escapeHtml(t('nextDay'))}" ${isAtToday ? 'disabled' : ''}>›</button>
             <button type="button" id="date-today" class="date-btn ${isPreset1d ? 'active' : ''}">${escapeHtml(t('today'))}</button>
             <button type="button" id="date-3d" class="date-btn ${isPreset3d ? 'active' : ''}">${escapeHtml(t('preset3d'))}</button>
             <button type="button" id="date-7d" class="date-btn ${isPreset7d ? 'active' : ''}">${escapeHtml(t('preset7d'))}</button>
             <button type="button" id="date-30d" class="date-btn ${isPreset30d ? 'active' : ''}">${escapeHtml(t('preset30d'))}</button>
+            <button type="button" id="date-all" class="date-btn ${isPresetAll ? 'active' : ''}">${escapeHtml(t('presetAll'))}</button>
           </div>
         </div>
 
@@ -1767,6 +1785,11 @@
       document.getElementById('date-30d')?.addEventListener('click', () => {
         const td = todayDateStr();
         switchDailyRange(shiftDateStr(td, -29), td);
+      });
+      document.getElementById('date-all')?.addEventListener('click', () => {
+        const td = todayDateStr();
+        const curEarliest = lastDailyData?.earliestDate || (Array.isArray(lastDailyData?.availableDates) && lastDailyData.availableDates.length > 0 ? lastDailyData.availableDates[lastDailyData.availableDates.length - 1] : td);
+        switchDailyRange(curEarliest, td);
       });
       syncUnifiedWrap();
     }
