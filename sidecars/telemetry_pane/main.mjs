@@ -19,7 +19,7 @@ import {
   readJsonl,
   toLocalDateKey,
 } from '../../lib/telemetry.mjs';
-import { getContextReport, getTaskLog, refreshCatalog } from './context_service.mjs';
+import { getContextReport, getTaskLog, lsRequest, refreshCatalog } from './context_service.mjs';
 import { isLoopbackHostname, normalizeLsHostname, writeJsonAtomic } from './context_utils.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -35,6 +35,8 @@ const dailySessionCache = new Map();
 const childRpcCache = new Map();
 // Checkpoint RPC 短期缓存：key = convId -> { ts, checkpointSteps }
 const checkpointRpcCache = new Map();
+// GetCascadeTrajectoryGeneratorMetadata 短期缓存：key = convId -> { ts, items }
+const generatorTimingCache = new Map();
 
 let persistedModelMap = loadPersistedModelMap();
 let modelMapVersion = 0;
@@ -349,6 +351,112 @@ async function fetchChildConversationsViaRpc(convId) {
   }
 }
 
+function parseProtoDurationMs(val) {
+  if (typeof val !== 'string' || !val) return null;
+  const secs = Number.parseFloat(val.replace(/s$/i, ''));
+  if (!Number.isFinite(secs) || secs < 0) return null;
+  return Math.round(secs * 1000);
+}
+
+async function fetchGeneratorTimingViaRpc(convId) {
+  const cached = generatorTimingCache.get(convId);
+  if (cached && Date.now() - cached.ts < 2000) return cached.items;
+
+  try {
+    const res = await lsRequest('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: convId });
+    const entries = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
+    const items = [];
+    for (const entry of entries) {
+      const cm = entry?.chatModel;
+      if (!cm) continue;
+      const ttftMs = parseProtoDurationMs(cm.timeToFirstToken);
+      const streamingMs = parseProtoDurationMs(cm.streamingDuration);
+      const totalMs = (ttftMs ?? 0) + (streamingMs ?? 0);
+      const retries = Array.isArray(cm.retryInfos) ? cm.retryInfos : [];
+      const usage = cm.usage || (retries.length > 0 ? retries[retries.length - 1]?.usage : null);
+      const stepIndices = Array.isArray(entry.stepIndices)
+        ? entry.stepIndices.map(Number).filter(Number.isFinite)
+        : [];
+      items.push({
+        stepIndices,
+        ttftMs: ttftMs !== null && ttftMs > 0 ? ttftMs : null,
+        totalMs: totalMs > 0 ? totalMs : null,
+        inputTokens: Number(usage?.inputTokens) || 0,
+        outputTokens: Number(usage?.outputTokens) || 0,
+        cacheReadTokens: Number(usage?.cacheReadTokens) || 0,
+      });
+    }
+    generatorTimingCache.set(convId, { ts: Date.now(), items });
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function enrichRunsWithRpcTiming(runs, rpcTimings) {
+  if (!Array.isArray(runs) || runs.length === 0 || !Array.isArray(rpcTimings) || rpcTimings.length === 0) {
+    return;
+  }
+  const allSteps = [];
+  for (const r of runs) {
+    for (const s of (r.steps || [])) {
+      allSteps.push(s);
+    }
+  }
+  const matchedSteps = new Set();
+
+  for (const item of rpcTimings) {
+    let target = null;
+    if (item.stepIndices.length > 0) {
+      target = allSteps.find((s) => !matchedSteps.has(s) && s.stepIndex !== null && item.stepIndices.includes(s.stepIndex));
+    }
+    if (!target && (item.inputTokens > 0 || item.outputTokens > 0 || item.cacheReadTokens > 0)) {
+      target = allSteps.find(
+        (s) =>
+          !matchedSteps.has(s) &&
+          s.inputTokens === item.inputTokens &&
+          s.outputTokens === item.outputTokens &&
+          s.cacheReadTokens === item.cacheReadTokens,
+      );
+    }
+    if (!target) continue;
+    matchedSteps.add(target);
+    if (item.ttftMs !== null) {
+      target.ttftMs = item.ttftMs;
+    }
+    if (target.latencyMs === null && item.totalMs !== null) {
+      target.latencyMs = item.totalMs;
+      target.tps = item.totalMs > 0
+        ? Number(((target.outputTokens / item.totalMs) * 1000).toFixed(1))
+        : null;
+    }
+  }
+
+  for (const r of runs) {
+    let timedSteps = 0;
+    let timedMs = 0;
+    let timedOutputTokens = 0;
+    let ttftSteps = 0;
+    let ttftSumMs = 0;
+    for (const s of (r.steps || [])) {
+      if (s.latencyMs !== null && s.latencyMs > 0) {
+        timedSteps += 1;
+        timedMs += s.latencyMs;
+        timedOutputTokens += s.outputTokens || 0;
+      }
+      if (s.ttftMs !== null && s.ttftMs !== undefined && s.ttftMs > 0) {
+        ttftSteps += 1;
+        ttftSumMs += s.ttftMs;
+      }
+    }
+    r.timedSteps = timedSteps;
+    r.avgLatencyMs = timedSteps > 0 ? Math.round(timedMs / timedSteps) : null;
+    r.effectiveTps = timedMs > 0 ? Number(((timedOutputTokens / timedMs) * 1000).toFixed(1)) : null;
+    r.ttftSteps = ttftSteps;
+    r.avgTtftMs = ttftSteps > 0 ? Math.round(ttftSumMs / ttftSteps) : null;
+  }
+}
+
 function summarizeRunsList(runs) {
   let inputTokens = 0;
   let outputTokens = 0;
@@ -356,10 +464,13 @@ function summarizeRunsList(runs) {
   let timedSteps = 0;
   let timedMs = 0;
   let timedOutputTokens = 0;
+  let ttftSteps = 0;
+  let ttftSumMs = 0;
   let costUsd = 0;
   let hasPricedStep = false;
   let stepCount = 0;
   let isRunning = false;
+  const modelMap = new Map();
 
   for (const r of runs) {
     stepCount += r.stepCount || 0;
@@ -377,15 +488,83 @@ function summarizeRunsList(runs) {
         timedMs += s.latencyMs;
         timedOutputTokens += s.outputTokens || 0;
       }
+      if (s.ttftMs !== null && s.ttftMs !== undefined && s.ttftMs > 0) {
+        ttftSteps += 1;
+        ttftSumMs += s.ttftMs;
+      }
+      const modelKey = s.baseModel || s.model || 'unknown';
+      let mAcc = modelMap.get(modelKey);
+      if (!mAcc) {
+        mAcc = {
+          model: modelKey,
+          displayName: s.displayName || formatModelDisplayName(modelKey),
+          stepCount: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          timedSteps: 0,
+          timedMs: 0,
+          timedOutputTokens: 0,
+          ttftSteps: 0,
+          ttftSumMs: 0,
+          costUsd: 0,
+          hasPricedStep: false,
+        };
+        modelMap.set(modelKey, mAcc);
+      }
+      mAcc.stepCount += 1;
+      mAcc.inputTokens += s.inputTokens || 0;
+      mAcc.outputTokens += s.outputTokens || 0;
+      mAcc.cacheReadTokens += s.cacheReadTokens || 0;
+      if (s.latencyMs !== null && s.latencyMs > 0) {
+        mAcc.timedSteps += 1;
+        mAcc.timedMs += s.latencyMs;
+        mAcc.timedOutputTokens += s.outputTokens || 0;
+      }
+      if (s.ttftMs !== null && s.ttftMs !== undefined && s.ttftMs > 0) {
+        mAcc.ttftSteps += 1;
+        mAcc.ttftSumMs += s.ttftMs;
+      }
+      if (s.costUsd !== null && s.costUsd !== undefined) {
+        mAcc.costUsd += s.costUsd;
+        mAcc.hasPricedStep = true;
+      }
     }
   }
 
   const totalTokens = inputTokens + outputTokens + cacheReadTokens;
   const cacheDenom = inputTokens + cacheReadTokens;
+  const modelBreakdown = Array.from(modelMap.values())
+    .map((m) => {
+      const mTotal = m.inputTokens + m.outputTokens + m.cacheReadTokens;
+      const mCacheDenom = m.inputTokens + m.cacheReadTokens;
+      return {
+        model: m.model,
+        displayName: m.displayName,
+        stepCount: m.stepCount,
+        inputTokens: m.inputTokens,
+        outputTokens: m.outputTokens,
+        cacheReadTokens: m.cacheReadTokens,
+        totalTokens: mTotal,
+        cacheHitRate: mCacheDenom > 0 ? Number(((m.cacheReadTokens / mCacheDenom) * 100).toFixed(1)) : 0,
+        avgLatencyMs: m.timedSteps > 0 ? Math.round(m.timedMs / m.timedSteps) : null,
+        avgTtftMs: m.ttftSteps > 0 ? Math.round(m.ttftSumMs / m.ttftSteps) : null,
+        effectiveTps: m.timedMs > 0 ? Number(((m.timedOutputTokens / m.timedMs) * 1000).toFixed(1)) : null,
+        costUsd: m.hasPricedStep ? m.costUsd : null,
+      };
+    })
+    .sort((a, b) => {
+      const costDiff = (b.costUsd ?? -1) - (a.costUsd ?? -1);
+      if (costDiff !== 0) return costDiff;
+      return b.totalTokens - a.totalTokens;
+    });
+
   return {
     stepCount,
     timedSteps,
     avgLatencyMs: timedSteps > 0 ? Math.round(timedMs / timedSteps) : null,
+    ttftSteps,
+    avgTtftMs: ttftSteps > 0 ? Math.round(ttftSumMs / ttftSteps) : null,
     effectiveTps: timedMs > 0 ? Number(((timedOutputTokens / timedMs) * 1000).toFixed(1)) : null,
     inputTokens,
     outputTokens,
@@ -394,6 +573,7 @@ function summarizeRunsList(runs) {
     cacheHitRate: cacheDenom > 0 ? Number(((cacheReadTokens / cacheDenom) * 100).toFixed(1)) : 0,
     costUsd: hasPricedStep ? costUsd : null,
     isRunning,
+    modelBreakdown,
   };
 }
 
@@ -680,11 +860,27 @@ app.api('/api/telemetry', async (data) => {
     }
   }
 
+  // 并行拉取主会话与子会话的真实 TTFT（来自 Language Server）
+  const mainTimingPromise = fetchGeneratorTimingViaRpc(convId);
+  const rawChildren = await Promise.all(
+    Array.from(childMap.values()).map(async (meta) => ({
+      meta,
+      childData: await readSingleConversationTelemetry(meta.conversationId),
+    })),
+  );
+  const childEntries = rawChildren.filter((x) => x.childData && x.childData.parsed.runs.length > 0);
+
+  const [mainRpcTimings, ...childRpcTimings] = await Promise.all([
+    mainTimingPromise,
+    ...childEntries.map((x) => fetchGeneratorTimingViaRpc(x.meta.conversationId)),
+  ]);
+  enrichRunsWithRpcTiming(mainData.parsed.runs, mainRpcTimings);
+
   let maxMtime = mainData.mtimeMs;
   const children = [];
-  for (const meta of childMap.values()) {
-    const childData = await readSingleConversationTelemetry(meta.conversationId);
-    if (!childData || childData.parsed.runs.length === 0) continue;
+  for (let i = 0; i < childEntries.length; i++) {
+    const { meta, childData } = childEntries[i];
+    enrichRunsWithRpcTiming(childData.parsed.runs, childRpcTimings[i]);
     maxMtime = Math.max(maxMtime, childData.mtimeMs);
     children.push({
       conversationId: meta.conversationId,

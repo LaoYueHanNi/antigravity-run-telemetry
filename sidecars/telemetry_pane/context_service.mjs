@@ -65,7 +65,7 @@ let catalogFetchedAt = 0;
 let catalogRetryAfter = 0;
 let catalogRefreshPromise = null;
 
-function lsRequest(method, body) {
+export function lsRequest(method, body) {
   const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   if (!addr || !csrf) return Promise.reject(new Error('no language server address'));

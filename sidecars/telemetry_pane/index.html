@@ -556,6 +556,67 @@
     .wrap.hide-model-meta .step-idx {
       display: none;
     }
+    .model-breakdown {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--rt-border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .model-breakdown-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--rt-muted);
+      letter-spacing: 0.02em;
+      margin-bottom: 4px;
+    }
+    .model-breakdown-item {
+      padding: 6px 8px;
+      border-radius: 7px;
+      transition: background 0.12s ease;
+    }
+    .model-breakdown-item:hover {
+      background: var(--rt-surface-hover);
+    }
+    .model-breakdown-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .model-breakdown-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--rt-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .model-breakdown-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--rt-mono);
+      font-size: 11px;
+      color: var(--rt-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .model-breakdown-sub {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 4px;
+      font-family: var(--rt-mono);
+      font-size: 11px;
+    }
+    .wrap.wrap-model-breakdown .model-breakdown-sub .step-tok {
+      flex-wrap: wrap;
+    }
     .step-cost {
       color: var(--rt-muted);
       font-weight: 500;
@@ -629,10 +690,15 @@
         navDaily: '每天',
         navContext: '上下文',
         avgLatency: '平均单步耗时',
+        avgTtft: '平均 TTFT',
         effectiveSpeed: '有效输出速率',
+        requestCount: '请求数',
+        reqUnit: '次',
         estCost: '估算费用',
         cacheHitRate: '缓存命中率',
         tokenUsageTitle: 'Token 用量明细',
+        byModelTitle: '按模型统计',
+        modelReqCount: '{n} 次',
         tokIn: '输入',
         tokOut: '输出',
         tokCache: '缓存读取',
@@ -668,10 +734,15 @@
         navDaily: 'Daily',
         navContext: 'Context',
         avgLatency: 'Avg Step Latency',
+        avgTtft: 'Avg TTFT',
         effectiveSpeed: 'Effective Speed',
+        requestCount: 'Requests',
+        reqUnit: 'reqs',
         estCost: 'Est. Cost',
         cacheHitRate: 'Cache Hit Rate',
         tokenUsageTitle: 'Token Usage (4 Items)',
+        byModelTitle: 'By Model',
+        modelReqCount: '{n} reqs',
         tokIn: 'Input',
         tokOut: 'Output',
         tokCache: 'Cache Read',
@@ -832,7 +903,7 @@
     }
 
     function syncUnifiedWrap() {
-      $app.classList.remove('wrap-summary', 'wrap-steps', 'wrap-tokens', 'hide-model-meta');
+      $app.classList.remove('wrap-summary', 'wrap-steps', 'wrap-tokens', 'wrap-model-breakdown', 'hide-model-meta');
       if (activeTab === 'context') return;
       if (activeTab === 'daily') {
         for (const el of $app.querySelectorAll('.step-model')) {
@@ -845,6 +916,12 @@
       for (const el of $app.querySelectorAll('.token-grid')) {
         if (el.scrollWidth > el.clientWidth + 1) {
           $app.classList.add('wrap-tokens');
+          break;
+        }
+      }
+      for (const el of $app.querySelectorAll('.model-breakdown-sub')) {
+        if (el.scrollWidth > el.clientWidth + 1) {
+          $app.classList.add('wrap-model-breakdown');
           break;
         }
       }
@@ -929,11 +1006,56 @@
       });
     }
 
-    function renderKpiAndTokenHtml(m) {
+    function renderKpiAndTokenHtml(m, opts = {}) {
       const total = Math.max(1, m.totalTokens || 0);
       const pIn = (((m.inputTokens || 0) / total) * 100).toFixed(2);
       const pOut = (((m.outputTokens || 0) / total) * 100).toFixed(2);
       const pCache = (((m.cacheReadTokens || 0) / total) * 100).toFixed(2);
+      const extendedCardsHtml = opts.showExtendedKpi
+        ? `
+          <div class="card">
+            <div class="kpi-label">${escapeHtml(t('avgTtft'))}</div>
+            <div class="kpi-value">${fmtMs(m.avgTtftMs)}</div>
+          </div>
+          <div class="card">
+            <div class="kpi-label">${escapeHtml(t('requestCount'))}</div>
+            <div class="kpi-value">${fmtNum(m.stepCount || 0)}<span class="kpi-unit">${escapeHtml(t('reqUnit'))}</span></div>
+          </div>
+        `
+        : '';
+
+      const models = opts.showModelBreakdown && Array.isArray(m.modelBreakdown) ? m.modelBreakdown : [];
+      const breakdownHtml = models.length > 0
+        ? `
+          <div class="model-breakdown">
+            <div class="model-breakdown-title">${escapeHtml(t('byModelTitle'))}</div>
+            ${models.map(mb => {
+              const costStr = fmtUsdInline(mb.costUsd);
+              const tok = [
+                tokChip('in', t('tokIn'), mb.inputTokens),
+                tokChip('out', t('tokOut'), mb.outputTokens),
+                tokChip('cache', t('tokCache'), mb.cacheReadTokens),
+                tokChip('total', t('tokTotal'), mb.totalTokens),
+              ].join('');
+              return `
+                <div class="model-breakdown-item">
+                  <div class="model-breakdown-top">
+                    <span class="model-breakdown-name" title="${escapeHtml(mb.model)}">${escapeHtml(mb.displayName || mb.model)}</span>
+                    <span class="model-breakdown-meta">
+                      ${costStr ? `<span class="step-cost">${escapeHtml(costStr)}</span>` : ''}
+                      <span>${escapeHtml(t('modelReqCount', { n: mb.stepCount }))}</span>
+                    </span>
+                  </div>
+                  <div class="model-breakdown-sub">
+                    <span class="step-tok">${tok}</span>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `
+        : '';
+
       return `
         <div class="grid-2">
           <div class="card">
@@ -944,6 +1066,7 @@
             <div class="kpi-label">${escapeHtml(t('effectiveSpeed'))}</div>
             <div class="kpi-value">${m.effectiveTps !== null && m.effectiveTps !== undefined ? `${m.effectiveTps}<span class="kpi-unit">tok/s</span>` : '—'}</div>
           </div>
+          ${extendedCardsHtml}
           <div class="card">
             <div class="kpi-label">${escapeHtml(t('estCost'))}</div>
             <div class="kpi-value">${fmtCost(m.costUsd)}</div>
@@ -979,6 +1102,7 @@
               <span class="token-num">${fmtNum(m.totalTokens)}</span>
             </div>
           </div>
+          ${breakdownHtml}
         </div>
       `;
     }
@@ -1080,7 +1204,7 @@
       if (selectionMode === 'main') {
         run = data.mainSummary || latestRun;
       } else if (selectionMode === 'subagents') {
-        run = data.subagentsSummary || { stepCount: 0, timedSteps: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, cacheHitRate: 0, avgLatencyMs: null, effectiveTps: null, costUsd: null, isRunning: false };
+        run = data.subagentsSummary || { stepCount: 0, timedSteps: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, cacheHitRate: 0, avgLatencyMs: null, avgTtftMs: null, effectiveTps: null, costUsd: null, isRunning: false, modelBreakdown: [] };
       } else {
         selectionMode = 'all';
         run = (hasChildren && data.combinedSummary) ? data.combinedSummary : (data.mainSummary || latestRun);
@@ -1144,7 +1268,7 @@
           </span>
         </div>
 
-        ${renderKpiAndTokenHtml(run)}
+        ${renderKpiAndTokenHtml(run, { showExtendedKpi: true, showModelBreakdown: true })}
 
         ${timingNotice}
 
