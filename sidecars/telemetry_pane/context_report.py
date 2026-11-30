@@ -1278,10 +1278,15 @@ def _latest_usage_gen_idx(gens: list[Msg]) -> int:
 
 
 def collect_cache_stats(gens: list[Msg]) -> dict:
-    """Compute latest-turn and session-cumulative prompt cache hit rates from gen_metadata."""
+    """Compute latest-turn, session-cumulative, and steady-state prompt cache hit rates from gen_metadata."""
     generations = 0
     session_input = 0
     session_cache_read = 0
+    steady_turns = 0
+    steady_input = 0
+    steady_cache_read = 0
+    seen_valid = False
+    prev_model = ""
     latest_idx = _latest_usage_gen_idx(gens)
     last_input = 0
     last_cache_read = 0
@@ -1301,9 +1306,18 @@ def collect_cache_stats(gens: list[Msg]) -> dict:
         generations += 1
         session_input += inp
         session_cache_read += cache_read
+        cur_model = chat.str(19).strip() or chat.str(21).strip() or ""
+        if seen_valid and (not cur_model or not prev_model or cur_model == prev_model):
+            steady_turns += 1
+            steady_input += inp
+            steady_cache_read += cache_read
+        seen_valid = True
+        if cur_model:
+            prev_model = cur_model
 
     last_total_input = last_input + last_cache_read
     session_total_input = session_input + session_cache_read
+    steady_total_input = steady_input + steady_cache_read
     return {
         "generations": generations,
         "last_hit_rate": round(last_cache_read / last_total_input * 100.0, 1) if last_total_input > 0 else None,
@@ -1314,6 +1328,10 @@ def collect_cache_stats(gens: list[Msg]) -> dict:
         "session_cache_read_tokens": session_cache_read,
         "session_input_tokens": session_input,
         "session_total_input_tokens": session_total_input,
+        "steady_turns": steady_turns,
+        "steady_hit_rate": round(steady_cache_read / steady_total_input * 100.0, 1) if steady_total_input > 0 else None,
+        "steady_input_tokens": steady_input,
+        "steady_cache_read_tokens": steady_cache_read,
     }
 
 
@@ -2545,6 +2563,178 @@ def request_budget(gen: Msg | None) -> int:
     return cwm.int(4, signed32=True) if cwm is not None else 0
 
 
+STEP_TYPE_NAMES = {v: k for k, v in STEP_TYPES.items()}
+
+
+def _step_diag_info(step: Step) -> tuple[str, str]:
+    """Extract metadata-only (tool_label, target_summary) without tool output body."""
+    raw_type = STEP_TYPE_NAMES.get(step.type, f"TOOL_{step.type}")
+    tool_label = raw_type.lower().replace("_", " ")
+    target = ""
+
+    tc = step.md.msg(4) if step.md is not None else None
+    if tc is not None and tc.str(2):
+        tool_label = tc.str(2).strip()
+        args = _parse_json_dict(tc.str(3))
+        if args:
+            for k in ("AbsolutePath", "Path", "FilePath", "path", "cwd"):
+                v = args.get(k)
+                if isinstance(v, str) and v.strip():
+                    target = shorten_path(v.strip()).rsplit("/", 1)[-1]
+                    break
+            if not target:
+                for k in ("CommandLine", "command", "toolSummary", "Description"):
+                    v = args.get(k)
+                    if isinstance(v, str) and v.strip():
+                        target = v.strip().splitlines()[0][:48]
+                        break
+
+    if not target:
+        vf = step.payload(STEP_VIEW_FILE)
+        if vf is not None and vf.str(1):
+            target = shorten_path(vf.str(1)).rsplit("/", 1)[-1]
+        else:
+            ca = step.payload(STEP_CODE_ACTION)
+            if ca is not None:
+                res = ca.msg(2)
+                ed = res.msg(1) if res is not None else None
+                if ed is not None and ed.str(8):
+                    target = shorten_path(ed.str(8)).rsplit("/", 1)[-1]
+    return tool_label, target
+
+
+def collect_context_diagnostics(
+    steps: list[Step],
+    gen: Msg | None,
+    st: dict,
+    limit: int,
+    cache_stats: dict,
+) -> dict:
+    """Compute orthogonal 3-axis context health diagnostics (locality, tool rot, pressure)."""
+    chat = gen.msg(1) if gen is not None else None
+    chat_start = chat.msg(9) if chat is not None else None
+    newer_pos, newer_step = checkpoint_newer_than_generation(steps, chat_start)
+    active_ck_id = chat_start.int(2, signed32=True) if (chat_start is not None and chat_start.has(2)) else -1
+    cutoff_pos = newer_pos
+    if newer_step is None and active_ck_id >= 0:
+        for pos, s in enumerate(steps):
+            ck = s.payload(STEP_CHECKPOINT)
+            if ck is not None and s.status == STATUS_DONE and ck.int(1) == active_ck_id:
+                cutoff_pos = pos
+    active_steps = steps[cutoff_pos + 1:] if cutoff_pos >= 0 else steps
+
+    user_turns = 0
+    tool_entries = []
+    for s in active_steps:
+        cat = step_category(s.type)
+        if cat == CAT_USER:
+            user_turns += 1
+        elif cat == CAT_TOOL:
+            tok = step_tokens(s)
+            if tok > 0:
+                tool_entries.append((s, user_turns, tok))
+
+    grace_tau = 3
+    stale_items = []
+    stale_tokens = 0
+    for s, turn_idx, tok in tool_entries:
+        stayed = user_turns - turn_idx
+        if stayed >= grace_tau:
+            stale_tokens += tok
+            tool_label, target = _step_diag_info(s)
+            stale_items.append({
+                "step_index": s.idx,
+                "tool": tool_label,
+                "target": target,
+                "tokens": tok,
+                "stayed_turns": stayed,
+            })
+    stale_items.sort(key=lambda x: x["tokens"], reverse=True)
+
+    active_chat_tokens = max(1, st["user"] + st["agent"] + st["tool"] + st["system_messages"])
+    rot_ratio = round(stale_tokens / active_chat_tokens * 100.0, 1) if stale_tokens > 0 else 0.0
+    if stale_tokens >= 30_000 or rot_ratio >= 45.0:
+        rot_level = "critical"
+    elif stale_tokens >= 10_000 or rot_ratio >= 25.0:
+        rot_level = "warn"
+    else:
+        rot_level = "ok"
+
+    steady_turns = cache_stats.get("steady_turns", 0) or 0
+    steady_hit = cache_stats.get("steady_hit_rate")
+    if steady_turns >= 2 and steady_hit is not None:
+        if steady_hit < 50.0:
+            locality_level = "critical"
+        elif steady_hit < 75.0:
+            locality_level = "warn"
+        else:
+            locality_level = "ok"
+    else:
+        locality_level = "ok"
+
+    used = st["total"]
+    used_pct = round(min(100.0, pct(used, limit)), 1) if limit > 0 else 0.0
+    if used_pct >= 85.0:
+        pressure_level = "critical"
+    elif used_pct >= 65.0:
+        pressure_level = "warn"
+    else:
+        pressure_level = "ok"
+
+    fixed_tokens = sum(st[k] for k in (
+        "system_prompt", "system_tools", "system_overhead", "rules", "skills",
+        "subagents", "legacy_workflows", "workflows", "plugins", "mcp_tools", "system_messages",
+    ))
+
+    rank = {"ok": 0, "warn": 1, "critical": 2}
+    axis_ranks = [
+        (rank[pressure_level], "pressure"),
+        (rank[locality_level], "locality"),
+        (rank[rot_level], "rot"),
+    ]
+    axis_ranks.sort(key=lambda x: x[0], reverse=True)
+    top_rank, top_reason = axis_ranks[0]
+
+    level = "critical" if top_rank == 2 else ("warn" if top_rank == 1 else "ok")
+    trigger_reason = top_reason if top_rank > 0 else "healthy"
+
+    if used_pct >= 75.0 and locality_level != "ok":
+        level = "critical"
+        trigger_reason = "multiplier"
+    elif user_turns < 4 and used_pct < 40.0 and locality_level == "ok" and level != "ok":
+        level = "ok"
+        trigger_reason = "gated"
+
+    return {
+        "level": level,
+        "trigger_reason": trigger_reason,
+        "user_turns": user_turns,
+        "grace_turns": grace_tau,
+        "locality": {
+            "level": locality_level,
+            "steady_hit_rate": steady_hit,
+            "steady_turns": steady_turns,
+            "last_hit_rate": cache_stats.get("last_hit_rate"),
+            "uncached_input_tokens": cache_stats.get("steady_input_tokens", 0) or 0,
+        },
+        "rot": {
+            "level": rot_level,
+            "stale_count": len(stale_items),
+            "stale_tokens": stale_tokens,
+            "rot_ratio": rot_ratio,
+            "top_items": stale_items[:5],
+        },
+        "pressure": {
+            "level": pressure_level,
+            "used_pct": used_pct,
+            "free_tokens": max(0, limit - used) if limit > 0 else 0,
+            "fixed_tokens": fixed_tokens,
+            "tool_tokens": st["tool"],
+            "checkpoints_count": len(st["checkpoints"]),
+        },
+    }
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2644,6 +2834,7 @@ def main():
             "skill_files": [{"path": p, "tokens": t} for p, t in st["skill_files"]],
             "system_files": [{"path": p} for p, _ in system_files],
             "background_tasks": extract_background_tasks(steps, db_path=db_path),
+            "diagnostics": collect_context_diagnostics(steps, gen, st, limit, cache_stats),
             "cache_stats": cache_stats,
             "output_stats": output_stats,
             "speed_stats": speed_stats,

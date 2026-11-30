@@ -386,6 +386,146 @@
 
   .empty { margin: 48px 8px; text-align: center; color: var(--dim); }
   footer { margin-top: 16px; font-size: 11px; color: var(--dim); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+  /* context diagnostics */
+  .diag-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--line); color: var(--dim);
+  }
+  .diag-pill.ok {
+    color: var(--c-done);
+    border-color: rgba(63, 185, 80, .35);
+    background: rgba(63, 185, 80, .1);
+  }
+  .diag-pill.warn {
+    color: var(--c-tool);
+    border-color: rgba(227, 160, 8, .4);
+    background: rgba(227, 160, 8, .1);
+  }
+  .diag-pill.critical {
+    color: var(--c-error);
+    border-color: rgba(248, 81, 73, .45);
+    background: rgba(248, 81, 73, .12);
+  }
+  .diag-summary {
+    font-size: 12px;
+    color: var(--fg);
+    margin: 0 0 8px;
+    line-height: 1.45;
+  }
+  .diag-axes {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  @media (max-width: 340px) {
+    .diag-axes { grid-template-columns: 1fr; }
+  }
+  .diag-axis {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    padding: 7px 9px;
+    min-width: 0;
+  }
+  .diag-axis-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--dim);
+    margin-bottom: 3px;
+  }
+  .diag-axis-dot {
+    width: 6px; height: 6px; border-radius: 50%; flex: none;
+    background: var(--c-done);
+  }
+  .diag-axis-dot.warn { background: var(--c-tool); }
+  .diag-axis-dot.critical { background: var(--c-error); }
+  .diag-axis-val {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .diag-axis-sub {
+    font-size: 10.5px;
+    color: var(--dim);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .diag-stale-box {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    padding: 6px 8px;
+  }
+  .diag-stale-toggle {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--dim);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    text-align: left;
+  }
+  .diag-stale-toggle:hover { color: var(--fg); }
+  .diag-stale-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+  }
+  .diag-stale-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 4px;
+    border-radius: 5px;
+    font-size: 11px;
+  }
+  .diag-stale-row:hover { background: var(--surface-hover); }
+  .diag-stale-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .diag-stale-tool {
+    color: var(--fg);
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .diag-stale-target {
+    color: var(--dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .diag-stale-right {
+    color: var(--dim);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -432,6 +572,26 @@
       secTokenUsage: 'Token 占用',
       secCost: '估算费用',
       secModels: '模型分布',
+      secDiagnostics: '上下文占用诊断',
+      diag_ok: '健康',
+      diag_warn: '关注',
+      diag_critical: '需压缩',
+      diag_reason_healthy: '前缀缓存、工具滞留与水位均处于健康区间。',
+      diag_reason_gated: '短会话前期波动已自动抑制，当前无需干预。',
+      diag_reason_locality: '稳态前缀缓存命中率偏低，存在重复全价重算开销。',
+      diag_reason_rot: '超龄工具输出滞留较多，持续占用后续每轮输入上下文。',
+      diag_reason_pressure: '上下文水位偏高，接近触发自动压缩或上限阈值。',
+      diag_reason_multiplier: '高水位叠加缓存失稳，建议立即压缩或新开会话。',
+      diagLocality: '前缀缓存',
+      diagRot: '工具滞留',
+      diagPressure: '水位负载',
+      diagSteadyTurns: '{n} 稳态轮',
+      diagNoSteady: '待积累轮次',
+      diagStaleCount: '{n} 项 ≥{tau}轮',
+      diagFixed: '底座 {n}',
+      diagStaleHeader: '超龄工具输出 (≥{tau} 轮)',
+      diagStaleNone: '暂无超龄滞留工具输出',
+      diagTurnsAgo: '{n} 轮前',
       secTasks: '后台任务',
       secCheckpoints: '检查点',
       secKnowledge: '知识库文件',
@@ -536,6 +696,26 @@
       secTokenUsage: 'Token usage',
       secCost: 'Estimated cost',
       secModels: 'Models',
+      secDiagnostics: 'Context Diagnostics',
+      diag_ok: 'Healthy',
+      diag_warn: 'Watch',
+      diag_critical: 'Compact',
+      diag_reason_healthy: 'Prefix cache, tool retention, and context pressure are healthy.',
+      diag_reason_gated: 'Early short-session variance suppressed; no action needed.',
+      diag_reason_locality: 'Steady-state prefix cache hit rate is low, causing extra re-computation.',
+      diag_reason_rot: 'Aged tool outputs are lingering across turns and inflating input context.',
+      diag_reason_pressure: 'Context usage is high and approaching compaction or window limit.',
+      diag_reason_multiplier: 'High pressure combined with cache instability; compact or start fresh.',
+      diagLocality: 'Prefix Cache',
+      diagRot: 'Tool Rot',
+      diagPressure: 'Pressure',
+      diagSteadyTurns: '{n} steady',
+      diagNoSteady: 'Warming up',
+      diagStaleCount: '{n} items ≥{tau}t',
+      diagFixed: 'Base {n}',
+      diagStaleHeader: 'Aged Tool Outputs (≥{tau} turns)',
+      diagStaleNone: 'No aged tool outputs',
+      diagTurnsAgo: '{n}t old',
       secTasks: 'Background tasks',
       secCheckpoints: 'Checkpoints',
       secKnowledge: 'Knowledge files',
@@ -1428,6 +1608,102 @@
       + `<div class="group">${rows}</div></section>`;
   }
 
+  let diagStaleExpanded = false;
+
+  function diagnosticsSectionHtml(r) {
+    const d = r?.diagnostics;
+    if (!d) return '';
+    const level = d.level || 'ok';
+    const reasonKey = `diag_reason_${d.trigger_reason || 'healthy'}`;
+    const reasonText = t(reasonKey);
+    const loc = d.locality || {};
+    const rot = d.rot || {};
+    const pres = d.pressure || {};
+
+    const steadyHitStr = loc.steady_hit_rate !== null && loc.steady_hit_rate !== undefined
+      ? `${num(loc.steady_hit_rate).toFixed(1)}%`
+      : '—';
+    const steadySub = (loc.steady_turns || 0) > 0
+      ? t('diagSteadyTurns', { n: loc.steady_turns })
+      : t('diagNoSteady');
+
+    const staleTokStr = fmtTok(rot.stale_tokens || 0);
+    const staleSub = t('diagStaleCount', { n: rot.stale_count || 0, tau: d.grace_turns || 3 });
+
+    const presPctStr = `${num(pres.used_pct || 0).toFixed(1)}%`;
+    const presSub = t('diagFixed', { n: fmtTok(pres.fixed_tokens || 0) });
+
+    const topItems = Array.isArray(rot.top_items) ? rot.top_items : [];
+    const staleBoxHtml = topItems.length > 0
+      ? `
+        <div class="diag-stale-box">
+          <button type="button" class="diag-stale-toggle" id="diag-stale-toggle" aria-expanded="${diagStaleExpanded ? 'true' : 'false'}">
+            <span>${esc(t('diagStaleHeader', { tau: d.grace_turns || 3 }))} · ${esc(fmtTok(rot.stale_tokens || 0))}</span>
+            <span>${diagStaleExpanded ? '▾' : '▸'}</span>
+          </button>
+          <div class="diag-stale-list" id="diag-stale-list" ${diagStaleExpanded ? '' : 'hidden'}>
+            ${topItems.map((it) => `
+              <div class="diag-stale-row">
+                <div class="diag-stale-left">
+                  <span class="diag-stale-tool">${esc(it.tool || 'tool')}</span>
+                  ${it.target ? `<span class="diag-stale-target" title="${esc(it.target)}">${esc(it.target)}</span>` : ''}
+                </div>
+                <span class="diag-stale-right">${esc(fmtTok(it.tokens || 0))} · ${esc(t('diagTurnsAgo', { n: it.stayed_turns || 0 }))}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `
+      : `<div class="tasks-empty">${esc(t('diagStaleNone'))}</div>`;
+
+    return `
+      <section id="diagnostics-section">
+        <h2>${esc(t('secDiagnostics'))} <span class="hint"><span class="diag-pill ${esc(level)}">${esc(t(`diag_${level}`))}</span></span></h2>
+        <p class="diag-summary">${esc(reasonText)}</p>
+        <div class="diag-axes">
+          <div class="diag-axis">
+            <div class="diag-axis-head">
+              <span>${esc(t('diagLocality'))}</span>
+              <span class="diag-axis-dot ${esc(loc.level || 'ok')}"></span>
+            </div>
+            <div class="diag-axis-val">${esc(steadyHitStr)}</div>
+            <div class="diag-axis-sub">${esc(steadySub)}</div>
+          </div>
+          <div class="diag-axis">
+            <div class="diag-axis-head">
+              <span>${esc(t('diagRot'))}</span>
+              <span class="diag-axis-dot ${esc(rot.level || 'ok')}"></span>
+            </div>
+            <div class="diag-axis-val">${esc(staleTokStr)}</div>
+            <div class="diag-axis-sub">${esc(staleSub)}</div>
+          </div>
+          <div class="diag-axis">
+            <div class="diag-axis-head">
+              <span>${esc(t('diagPressure'))}</span>
+              <span class="diag-axis-dot ${esc(pres.level || 'ok')}"></span>
+            </div>
+            <div class="diag-axis-val">${esc(presPctStr)}</div>
+            <div class="diag-axis-sub">${esc(presSub)}</div>
+          </div>
+        </div>
+        ${staleBoxHtml}
+      </section>
+    `;
+  }
+
+  function bindDiagnosticsEvents() {
+    const btn = document.getElementById('diag-stale-toggle');
+    const list = document.getElementById('diag-stale-list');
+    if (!btn || !list) return;
+    btn.addEventListener('click', () => {
+      diagStaleExpanded = !diagStaleExpanded;
+      btn.setAttribute('aria-expanded', diagStaleExpanded ? 'true' : 'false');
+      list.hidden = !diagStaleExpanded;
+      const arrow = btn.lastElementChild;
+      if (arrow) arrow.textContent = diagStaleExpanded ? '▾' : '▸';
+    });
+  }
+
   function render(r) {
     const scrollY = window.scrollY;
     const limit = num(r.limit_tokens);
@@ -1445,7 +1721,7 @@
       ${categories(r)}
       ${costSectionHtml(r)}
       ${modelsSectionHtml(r)}
-      ${tasksSectionHtml(r)}
+      ${diagnosticsSectionHtml(r)}
       ${checkpoints(r)}
       ${files(t('secKnowledge'), '/rules', r.knowledge_files)}
       ${files(t('secArtifacts'), '/artifact', r.artifact_files)}`;
@@ -1468,7 +1744,7 @@
     bindDisclosure('cost-sub-toggle', 'cost-sub-models', () => costSubExpanded, (v) => { costSubExpanded = v; });
     bindDisclosure('ck-toggle', 'ck-history-list', () => ckExpanded, (v) => { ckExpanded = v; });
     bindBarHover(r);
-    bindTasksEvents();
+    bindDiagnosticsEvents();
     window.scrollTo(0, scrollY);
   }
 
@@ -1532,7 +1808,6 @@
         render(data);
       }
       setLiveOnline(true);
-      await refreshExpandedRunningLogs();
     } catch (err) {
       if (err && err.name === 'AbortError') return;
       if (seq !== reportSeq) return;
