@@ -739,46 +739,63 @@ function enumerateDateRange(startDate, endDate) {
 function buildTrendBucketsSkeleton(dateList) {
   const days = dateList.length;
   const buckets = [];
-  const lookup = new Map(); // dateKey -> { granularity, mapFn }
+  const lookup = new Map();
 
-  if (days <= 3) {
-    const slotSize2h = days === 1 ? 1 : days === 2 ? 2 : 3;
-    const hourStep = slotSize2h * 2;
-    const slotsPerDay = 24 / hourStep;
+  // 1~6 天：按 2h / 4h / 6h / 8h / 10h / 12h 划分，固定 <= 12 个桶
+  if (days <= 6) {
+    const slotSize2h = days; // 每个桶包含的 2h 槽数量
+    const hourStep = slotSize2h * 2; // 2, 4, 6, 8, 10, 12 小时
+    const totalBuckets = 12;
     const granularity = `${hourStep}h`;
 
-    for (let di = 0; di < days; di++) {
-      const dateStr = dateList[di];
-      const mmdd = dateStr.slice(5).replace('-', '/');
-      const daySlots = [];
-      for (let si = 0; si < slotsPerDay; si++) {
-        const startH = si * hourStep;
-        const endH = startH + hourStep;
-        const startStr = `${String(startH).padStart(2, '0')}:00`;
-        const endStr = `${String(endH).padStart(2, '0')}:00`;
-        const label = days === 1 ? startStr : (si === 0 ? `${mmdd} ${String(startH).padStart(2, '0')}h` : `${String(startH).padStart(2, '0')}h`);
-        const b = {
-          key: `${dateStr}#${si}`,
-          label,
-          tooltipLabel: days === 1 ? `${startStr}-${endStr}` : `${mmdd} ${startStr}-${endStr}`,
-          acc: createDailyAcc(),
-          sessionIds: new Set(),
-        };
-        buckets.push(b);
-        daySlots.push(b);
-      }
-      lookup.set(dateStr, { slotSize2h, daySlots });
+    let prevDateIdx = -1;
+    for (let bi = 0; bi < totalBuckets; bi++) {
+      const startTotalH = bi * hourStep;
+      const endTotalH = startTotalH + hourStep;
+      const startDayIdx = Math.min(days - 1, Math.floor(startTotalH / 24));
+      const startH = startTotalH % 24;
+      const endDayIdx = Math.min(days - 1, Math.floor((endTotalH - 1) / 24));
+      const endH = endTotalH % 24 === 0 ? 24 : endTotalH % 24;
+      const startMmdd = dateList[startDayIdx].slice(5).replace('-', '/');
+      const endMmdd = dateList[endDayIdx].slice(5).replace('-', '/');
+      const startHm = `${String(startH).padStart(2, '0')}:00`;
+      const endHm = `${String(endH).padStart(2, '0')}:00`;
+
+      const label = days === 1
+        ? startHm
+        : (startDayIdx !== prevDateIdx ? `${startMmdd} ${String(startH).padStart(2, '0')}h` : `${String(startH).padStart(2, '0')}h`);
+      prevDateIdx = startDayIdx;
+
+      const tooltipLabel = days === 1
+        ? `${startHm}-${endHm}`
+        : (startDayIdx === endDayIdx
+            ? `${startMmdd} ${startHm}-${endHm}`
+            : `${startMmdd} ${startHm} ~ ${endMmdd} ${endHm}`);
+
+      buckets.push({
+        key: `${dateList[0]}#${bi}`,
+        label,
+        tooltipLabel,
+        acc: createDailyAcc(),
+        sessionIds: new Set(),
+      });
     }
-    return { granularity, buckets, lookup, mode: 'subday' };
+
+    for (let di = 0; di < days; di++) {
+      lookup.set(dateList[di], di);
+    }
+    return { granularity, buckets, lookup, mode: 'subday', slotSize2h };
   }
 
-  const groupDays = days > 210 ? 30 : (days > 28 ? 7 : 1);
+  // > 6 天：按 1天 / 2天 / 3天 / 4天 / 5天 / 6天 / 1周 / 2周 / 30天... 阶梯递增，确保桶数 <= 12
+  const DAY_STEPS = [1, 2, 3, 4, 5, 6, 7, 14, 30, 60, 90, 180, 365];
+  const groupDays = DAY_STEPS.find((g) => Math.ceil(days / g) <= 12) || Math.ceil(days / 12);
   const granularity = `${groupDays}d`;
   for (let i = 0; i < days; i += groupDays) {
     const slice = dateList.slice(i, i + groupDays);
     const first = slice[0];
     const last = slice[slice.length - 1];
-    const fmtShort = (s) => (days > 210 ? s.slice(2).replaceAll('-', '/') : s.slice(5).replace('-', '/'));
+    const fmtShort = (s) => (days > 180 ? s.slice(2).replaceAll('-', '/') : s.slice(5).replace('-', '/'));
     const label = fmtShort(first);
     const tooltipLabel = first === last ? first : `${first} ~ ${last}`;
     const b = {
@@ -996,11 +1013,12 @@ async function computeDailySummary(startDate, endDate) {
       }
 
       if (trendPlan.mode === 'subday') {
-        const plan = trendPlan.lookup.get(dateKey);
-        if (plan) {
+        const dayIdx = trendPlan.lookup.get(dateKey);
+        if (dayIdx !== undefined) {
           for (const [slotIdx, se] of dayEntry.slots2h.entries()) {
-            const targetIdx = Math.floor(slotIdx / plan.slotSize2h);
-            const targetBucket = plan.daySlots[targetIdx];
+            const globalSlot2h = dayIdx * 12 + slotIdx;
+            const targetIdx = Math.floor(globalSlot2h / trendPlan.slotSize2h);
+            const targetBucket = trendPlan.buckets[targetIdx];
             if (targetBucket) {
               for (const sid of se.sessionIds) targetBucket.sessionIds.add(sid);
               mergeMetricInto(targetBucket.acc, se.acc);

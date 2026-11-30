@@ -1563,8 +1563,22 @@
         return `<text x="${p.x.toFixed(1)}" y="${H - 5}" text-anchor="${anchor}" font-size="9.5" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(p.b.label)}</text>`;
       }).join('');
 
-      const granKey = `gran_${data.trendGranularity || '1d'}`;
-      const granLabel = t(granKey);
+      const formatGranularityLabel = (gran) => {
+        const g = gran || '1d';
+        if (g.endsWith('h')) {
+          const numH = g.slice(0, -1);
+          return LANG === 'zh' ? `${numH}小时` : `${numH}h`;
+        }
+        if (g === '1d') return LANG === 'zh' ? '按天' : '1d';
+        if (g === '7d') return LANG === 'zh' ? '1周' : '1w';
+        if (g === '14d') return LANG === 'zh' ? '2周' : '2w';
+        if (g.endsWith('d')) {
+          const numD = g.slice(0, -1);
+          return LANG === 'zh' ? `${numD}天` : `${numD}d`;
+        }
+        return g;
+      };
+      const granLabel = formatGranularityLabel(data.trendGranularity);
       const peakStr = maxVal > 0 ? t('trendPeak', { val: formatTrendMetricVal(activeOpt.key, activeOpt.key === 'cacheHitRate' ? Math.max(...vals) : maxVal) }) : '—';
 
       return `
