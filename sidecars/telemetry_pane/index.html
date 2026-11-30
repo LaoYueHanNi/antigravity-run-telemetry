@@ -819,6 +819,7 @@
         estCost: '估算费用',
         cacheHitRate: '缓存命中率',
         tokenUsageTitle: 'Token 用量明细',
+        tokenUsageShort: 'Token 用量',
         byModelTitle: '按模型统计',
         modelReqCount: '{n} 次',
         tokIn: '输入',
@@ -877,6 +878,7 @@
         estCost: 'Est. Cost',
         cacheHitRate: 'Cache Hit Rate',
         tokenUsageTitle: 'Token Usage (4 Items)',
+        tokenUsageShort: 'Token Usage',
         byModelTitle: 'By Model',
         modelReqCount: '{n} reqs',
         tokIn: 'Input',
@@ -1478,13 +1480,33 @@
 
     function formatTrendMetricVal(metric, val) {
       if (val === null || val === undefined || Number.isNaN(val)) return '—';
+      if (metric === 'costUsd') return fmtUsdInline(val) || '—';
+      if (metric === 'totalTokens') return fmtNum(val);
+      if (metric === 'cacheHitRate') return `${val}%`;
       if (metric === 'avgLatencyMs') return fmtMsPlain(val);
       if (metric === 'effectiveTps') return `${val} tok/s`;
-      if (metric === 'sessionCount') return t('sessUnit') ? `${fmtNum(val)} ${t('sessUnit')}` : fmtNum(val);
-      if (metric === 'stepCount') return `${fmtNum(val)} ${t('reqUnit')}`;
-      if (metric === 'costUsd') return fmtUsdInline(val) || '—';
-      if (metric === 'cacheHitRate') return `${val}%`;
       return String(val);
+    }
+
+    function formatTrendAxisVal(metric, val) {
+      const num = Number(val);
+      if (!Number.isFinite(num) || num <= 0) {
+        if (metric === 'costUsd') return '$0';
+        if (metric === 'cacheHitRate') return '0%';
+        if (metric === 'avgLatencyMs') return '0ms';
+        return '0';
+      }
+      if (metric === 'costUsd') {
+        if (num < 0.1) return `$${num.toFixed(3)}`;
+        if (num < 10) return `$${num.toFixed(2)}`;
+        if (num < 100) return `$${num.toFixed(1)}`;
+        return `$${Math.round(num)}`;
+      }
+      if (metric === 'totalTokens') return fmtNum(Math.round(num));
+      if (metric === 'cacheHitRate') return `${Math.round(num)}%`;
+      if (metric === 'avgLatencyMs') return num < 1000 ? `${Math.round(num)}ms` : `${(num / 1000).toFixed(1)}s`;
+      if (metric === 'effectiveTps') return num < 10 ? `${num.toFixed(1)}t/s` : `${Math.round(num)}t/s`;
+      return String(Math.round(num));
     }
 
     function renderDailyTrendCardHtml(data) {
@@ -1492,14 +1514,13 @@
       if (buckets.length === 0) return '';
 
       const metricOptions = [
+        { key: 'costUsd', label: t('estCost'), color: 'var(--rt-c-cache)' },
+        { key: 'totalTokens', label: t('tokenUsageShort'), color: 'var(--rt-c-in)' },
+        { key: 'cacheHitRate', label: t('cacheHitRate'), color: 'var(--rt-c-in)' },
         { key: 'avgLatencyMs', label: t('avgLatency'), color: 'var(--rt-c-out)' },
         { key: 'effectiveTps', label: t('effectiveSpeed'), color: 'var(--rt-c-out)' },
-        { key: 'sessionCount', label: t('sessionCount'), color: 'var(--rt-c-in)' },
-        { key: 'stepCount', label: t('requestCount'), color: 'var(--rt-c-in)' },
-        { key: 'costUsd', label: t('estCost'), color: 'var(--rt-c-cache)' },
-        { key: 'cacheHitRate', label: t('cacheHitRate'), color: 'var(--rt-c-in)' },
       ];
-      const activeOpt = metricOptions.find((o) => o.key === dailyTrendMetric) || metricOptions[4];
+      const activeOpt = metricOptions.find((o) => o.key === dailyTrendMetric) || metricOptions[0];
       const vals = buckets.map((b) => {
         const raw = b[activeOpt.key];
         return (raw === null || raw === undefined || Number.isNaN(Number(raw))) ? 0 : Number(raw);
@@ -1510,16 +1531,15 @@
       const safeMax = maxVal > 0 ? maxVal : 1;
 
       const W = 360;
-      const H = 146;
-      const padL = 6;
-      const padR = 6;
-      const padT = 10;
+      const H = 152;
+      const padL = 46;
+      const padR = 10;
+      const padT = 12;
       const padB = 22;
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
       const n = buckets.length;
       const stepW = plotW / Math.max(1, n);
-      const barW = Math.max(3, Math.min(24, stepW * 0.58));
 
       const pts = [];
       const hitsHtml = buckets.map((b, i) => {
@@ -1553,6 +1573,19 @@
         const rawV = p.val;
         const hasVal = rawV !== null && rawV !== undefined && Number(rawV) > 0;
         return `<circle class="trend-dot" data-dot-idx="${i}" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${hasVal ? '2.8' : '1.6'}" fill="${activeOpt.color}" opacity="${hasVal ? '0.95' : '0.35'}" />`;
+      }).join('');
+
+      const yAxisSteps = 5;
+      const yGridHtml = Array.from({ length: yAxisSteps + 1 }, (_, step) => {
+        const ratio = step / yAxisSteps;
+        const gy = padT + plotH - ratio * plotH;
+        const tickVal = maxVal > 0 ? safeMax * ratio : 0;
+        const tickLabel = formatTrendAxisVal(activeOpt.key, tickVal);
+        const dash = step === 0 ? '' : 'stroke-dasharray="2,3"';
+        return `
+          <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="var(--rt-border)" ${dash} stroke-width="1" />
+          <text x="${padL - 6}" y="${gy.toFixed(1)}" text-anchor="end" dominant-baseline="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(tickLabel)}</text>
+        `;
       }).join('');
 
       const maxTickCount = 5;
@@ -1597,9 +1630,7 @@
             <span id="trend-hover-val"></span>
           </div>
           <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-            <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--rt-border)" stroke-dasharray="2,3" stroke-width="1" />
-            <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--rt-border)" stroke-dasharray="2,3" stroke-width="1" />
-            <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--rt-border)" stroke-width="1" />
+            ${yGridHtml}
             ${linePath ? `<path d="${linePath}" fill="none" stroke="${activeOpt.color}" stroke-width="2" stroke-linecap="round" />` : ''}
             ${dotsHtml}
             ${hitsHtml}
