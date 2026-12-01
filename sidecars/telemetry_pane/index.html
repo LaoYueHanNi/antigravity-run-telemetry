@@ -531,6 +531,18 @@
       white-space: nowrap;
       font-weight: 600;
     }
+    .step-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .step-time {
+      font-family: var(--rt-mono);
+      font-size: 10.5px;
+      color: var(--rt-muted);
+      line-height: 1;
+    }
     .cache-pill {
       display: inline-flex;
       align-items: center;
@@ -826,9 +838,9 @@
         tokOut: '输出',
         tokCache: '缓存读取',
         tokTotal: '总计',
-        cacheMiss: '未命中缓存',
-        cacheWarn: '低命中 · {pct}%',
-        cacheHit: '命中 {pct}%',
+        cacheMiss: '未命中',
+        cacheWarn: '{pct}%',
+        cacheHit: '{pct}%',
         runFallback: '第 {n} 轮',
         stepsCount: '{n} 步',
         avgPrefix: '均值 {lat}',
@@ -885,9 +897,9 @@
         tokOut: 'Output',
         tokCache: 'Cache Read',
         tokTotal: 'Total',
-        cacheMiss: 'Cache Miss',
-        cacheWarn: 'Cache Miss · {pct}%',
-        cacheHit: 'Hit {pct}%',
+        cacheMiss: 'Miss',
+        cacheWarn: '{pct}%',
+        cacheHit: '{pct}%',
         runFallback: 'Run #{n}',
         stepsCount: '{n} steps',
         avgPrefix: 'Avg {lat}',
@@ -1028,6 +1040,16 @@
       if (n < 0.01) return `$${n.toFixed(4)}`;
       if (n < 0.1) return `$${n.toFixed(3)}`;
       return `$${n.toFixed(2)}`;
+    }
+
+    function fmtTimeHMS(val) {
+      if (!val) return '';
+      const d = typeof val === 'number' ? new Date(val) : new Date(val);
+      if (Number.isNaN(d.getTime())) return '';
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      return `${hh}:${mm}:${ss}`;
     }
 
     function escapeHtml(str) {
@@ -1309,6 +1331,7 @@
           : isPartialMiss
             ? `<span class="cache-pill warn">${escapeHtml(t('cacheWarn', { pct: hitPct }))}</span>`
             : `<span class="cache-pill hit">${escapeHtml(t('cacheHit', { pct: hitPct }))}</span>`;
+        const startHms = fmtTimeHMS(s.startedAt || s.createdAt);
         return `
           <div class="step-row">
             <div class="step-top">
@@ -1317,7 +1340,10 @@
                 ${thinkingPillHtml(s.thinkingLevel)}
                 ${s.isCheckpoint ? `<span class="checkpoint-pill">${escapeHtml(t('checkpointTag'))}</span>` : ''}
               </div>
-              ${pillHtml}
+              <div class="step-right">
+                ${startHms ? `<span class="step-time">${escapeHtml(startHms)}</span>` : ''}
+                ${pillHtml}
+              </div>
             </div>
             <div class="step-bottom">
               <div class="step-perf-group">
