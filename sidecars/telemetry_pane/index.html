@@ -1904,7 +1904,7 @@
     setInterval(() => {
       if (document.hidden) return;
       if (activeTab === 'session') pollSession();
-      else if (dailyEndDate >= todayDateStr()) pollDaily();
+      else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) pollDaily();
     }, 1500);
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;

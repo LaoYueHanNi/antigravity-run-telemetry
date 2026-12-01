@@ -42,12 +42,14 @@ let cachedAvailableDates = [];
 // 并发去重锁：key = startDate..endDate -> Promise
 const inFlightDailyPromises = new Map();
 let inFlightWarmup = null;
-// ListConversations 短期缓存：key = parentConvId -> { ts, items }
+// ListConversations 短期缓存：key = parentConvId -> { ts, stampKey, items }
 const childRpcCache = new Map();
-// Checkpoint RPC 短期缓存：key = convId -> { ts, checkpointSteps }
+// Checkpoint RPC 缓存：key = convId -> { ts, stampKey, modelMapVersion, checkpointSteps }
 const checkpointRpcCache = new Map();
-// GetCascadeTrajectoryGeneratorMetadata 短期缓存：key = convId -> { ts, items }
+const checkpointInFlight = new Map();
+// GetCascadeTrajectoryGeneratorMetadata 合并缓存：key = convId -> { ts, stampKey, items, sessionMap }
 const generatorTimingCache = new Map();
+const generatorMetaInFlight = new Map();
 
 let persistedModelMap = loadPersistedModelMap();
 let modelMapVersion = 0;
@@ -150,34 +152,90 @@ function lsServiceRequest(method, body, { timeoutMs = 2500, maxBytes = MAX_TRAJE
   });
 }
 
-async function fetchCheckpointStepsAndLearnModelMap(convId, { ttlMs = 2000 } = {}) {
+async function fetchGeneratorMetadata(convId, { stampKey = '', minRefreshMs = 2000 } = {}) {
+  const cached = generatorTimingCache.get(convId);
+  if (cached) {
+    const fileUnchanged = stampKey && cached.stampKey === stampKey && (cached.items.length > 0 || Date.now() - cached.ts < 15_000);
+    if (fileUnchanged || Date.now() - cached.ts < minRefreshMs) {
+      return { items: cached.items, sessionMap: cached.sessionMap || {} };
+    }
+  }
+  if (generatorMetaInFlight.has(convId)) return generatorMetaInFlight.get(convId);
+
+  const job = (async () => {
+    try {
+      const res = await lsRequest('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: convId });
+      const sessionMap = res ? parseGeneratorModelMap(res) : {};
+      mergePersistedModelMap(sessionMap);
+
+      const entries = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
+      const items = [];
+      for (const entry of entries) {
+        const cm = entry?.chatModel;
+        if (!cm) continue;
+        const ttftMs = parseProtoDurationMs(cm.timeToFirstToken);
+        const streamingMs = parseProtoDurationMs(cm.streamingDuration);
+        const totalMs = (ttftMs ?? 0) + (streamingMs ?? 0);
+        const retries = Array.isArray(cm.retryInfos) ? cm.retryInfos : [];
+        const usage = cm.usage || (retries.length > 0 ? retries[retries.length - 1]?.usage : null);
+        const stepIndices = Array.isArray(entry.stepIndices)
+          ? entry.stepIndices.map(Number).filter(Number.isFinite)
+          : [];
+        items.push({
+          stepIndices,
+          ttftMs: ttftMs !== null && ttftMs > 0 ? ttftMs : null,
+          totalMs: totalMs > 0 ? totalMs : null,
+          inputTokens: Number(usage?.inputTokens) || 0,
+          outputTokens: Number(usage?.outputTokens) || 0,
+          cacheReadTokens: Number(usage?.cacheReadTokens) || 0,
+        });
+      }
+      generatorTimingCache.set(convId, { ts: Date.now(), stampKey, items, sessionMap });
+      return { items, sessionMap };
+    } catch {
+      return cached ? { items: cached.items, sessionMap: cached.sessionMap || {} } : { items: [], sessionMap: {} };
+    } finally {
+      generatorMetaInFlight.delete(convId);
+    }
+  })();
+
+  generatorMetaInFlight.set(convId, job);
+  return job;
+}
+
+async function fetchCheckpointStepsAndLearnModelMap(convId, { stampKey = '', ttlMs = 5000 } = {}) {
   const cached = checkpointRpcCache.get(convId);
-  if (cached && Date.now() - cached.ts < ttlMs && cached.modelMapVersion === modelMapVersion) {
-    return cached.checkpointSteps;
+  if (cached && cached.modelMapVersion === modelMapVersion) {
+    const fileUnchanged = stampKey && cached.stampKey === stampKey;
+    if (fileUnchanged || Date.now() - cached.ts < ttlMs) {
+      return cached.checkpointSteps;
+    }
   }
+  if (checkpointInFlight.has(convId)) return checkpointInFlight.get(convId);
 
-  const body = { cascadeId: convId };
-  const [trajRes, metaRes] = await Promise.allSettled([
-    lsServiceRequest('GetCascadeTrajectory', body),
-    lsServiceRequest('GetCascadeTrajectoryGeneratorMetadata', body),
-  ]);
+  const job = (async () => {
+    try {
+      const [{ sessionMap }, trajRes] = await Promise.all([
+        fetchGeneratorMetadata(convId, { stampKey }),
+        lsServiceRequest('GetCascadeTrajectory', { cascadeId: convId }).catch(() => null),
+      ]);
+      const checkpointSteps = trajRes
+        ? parseCheckpointSteps(trajRes, sessionMap, persistedModelMap)
+        : [];
+      checkpointRpcCache.set(convId, {
+        ts: Date.now(),
+        stampKey,
+        modelMapVersion,
+        checkpointSteps,
+      });
+      return checkpointSteps;
+    } finally {
+      checkpointInFlight.delete(convId);
+    }
+  })();
 
-  let sessionMap = {};
-  if (metaRes.status === 'fulfilled' && metaRes.value) {
-    sessionMap = parseGeneratorModelMap(metaRes.value);
-    mergePersistedModelMap(sessionMap);
-  }
-
-  const checkpointSteps = trajRes.status === 'fulfilled' && trajRes.value
-    ? parseCheckpointSteps(trajRes.value, sessionMap, persistedModelMap)
-    : [];
-
-  checkpointRpcCache.set(convId, {
-    ts: Date.now(),
-    modelMapVersion,
-    checkpointSteps,
-  });
-  return checkpointSteps;
+  checkpointInFlight.set(convId, job);
+  return job;
 }
 
 function findAppDataDirs() {
@@ -221,7 +279,16 @@ function resolveConvRootDir(convId) {
   return null;
 }
 
-async function readSingleConversationTelemetry(convId, { forceTrajectoryRpc = false } = {}) {
+function getFileStampKey(filePath) {
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '0:0';
+  }
+}
+
+async function readSingleConversationTelemetry(convId) {
   const logsDir = resolveLogsDir(convId);
   if (!logsDir) return null;
 
@@ -236,14 +303,15 @@ async function readSingleConversationTelemetry(convId, { forceTrajectoryRpc = fa
   let mtimeMs = 0;
   try { mtimeMs = Math.max(mtimeMs, statSync(transcriptPath).mtimeMs); } catch {}
   try { mtimeMs = Math.max(mtimeMs, statSync(timingPath).mtimeMs); } catch {}
+  const stampKey = `${getFileStampKey(transcriptPath)}|${getFileStampKey(timingPath)}`;
 
   const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
-  const checkpointSteps = forceTrajectoryRpc || hasCheckpointRow
-    ? await fetchCheckpointStepsAndLearnModelMap(convId)
+  const checkpointSteps = hasCheckpointRow
+    ? await fetchCheckpointStepsAndLearnModelMap(convId, { stampKey })
     : [];
 
   const parsed = parseRuns(transcriptRows, timingEvents, checkpointSteps);
-  return { logsDir, transcriptRows, mtimeMs, parsed };
+  return { logsDir, transcriptRows, mtimeMs, stampKey, parsed };
 }
 
 function extractSwarmMembers(convId) {
@@ -322,9 +390,11 @@ function extractSubagentsFromTranscript(convId, transcriptRows) {
   return found;
 }
 
-async function fetchChildConversationsViaRpc(convId) {
+async function fetchChildConversationsViaRpc(convId, stampKey = '') {
   const cached = childRpcCache.get(convId);
-  if (cached && Date.now() - cached.ts < 5000) return cached.items;
+  if (cached && ((stampKey && cached.stampKey === stampKey && Date.now() - cached.ts < 30_000) || Date.now() - cached.ts < 5000)) {
+    return cached.items;
+  }
 
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
@@ -355,7 +425,7 @@ async function fetchChildConversationsViaRpc(convId) {
             label: c.annotations?.title || c.state?.summary || 'subagent',
           }))
       : [];
-    childRpcCache.set(convId, { ts: Date.now(), items });
+    childRpcCache.set(convId, { ts: Date.now(), stampKey, items });
     return items;
   } catch {
     return [];
@@ -369,39 +439,9 @@ function parseProtoDurationMs(val) {
   return Math.round(secs * 1000);
 }
 
-async function fetchGeneratorTimingViaRpc(convId) {
-  const cached = generatorTimingCache.get(convId);
-  if (cached && Date.now() - cached.ts < 2000) return cached.items;
-
-  try {
-    const res = await lsRequest('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: convId });
-    const entries = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
-    const items = [];
-    for (const entry of entries) {
-      const cm = entry?.chatModel;
-      if (!cm) continue;
-      const ttftMs = parseProtoDurationMs(cm.timeToFirstToken);
-      const streamingMs = parseProtoDurationMs(cm.streamingDuration);
-      const totalMs = (ttftMs ?? 0) + (streamingMs ?? 0);
-      const retries = Array.isArray(cm.retryInfos) ? cm.retryInfos : [];
-      const usage = cm.usage || (retries.length > 0 ? retries[retries.length - 1]?.usage : null);
-      const stepIndices = Array.isArray(entry.stepIndices)
-        ? entry.stepIndices.map(Number).filter(Number.isFinite)
-        : [];
-      items.push({
-        stepIndices,
-        ttftMs: ttftMs !== null && ttftMs > 0 ? ttftMs : null,
-        totalMs: totalMs > 0 ? totalMs : null,
-        inputTokens: Number(usage?.inputTokens) || 0,
-        outputTokens: Number(usage?.outputTokens) || 0,
-        cacheReadTokens: Number(usage?.cacheReadTokens) || 0,
-      });
-    }
-    generatorTimingCache.set(convId, { ts: Date.now(), items });
-    return items;
-  } catch {
-    return [];
-  }
+async function fetchGeneratorTimingViaRpc(convId, stampKey = '') {
+  const { items } = await fetchGeneratorMetadata(convId, { stampKey });
+  return items;
 }
 
 function enrichRunsWithRpcTiming(runs, rpcTimings) {
@@ -645,11 +685,12 @@ async function getSessionDailyBuckets(convId, logsDir) {
     return { buckets: cached.buckets, stampKey: `${trStamp.mtimeMs}:${trStamp.size}:${tmStamp.mtimeMs}:${tmStamp.size}` };
   }
 
+  const stampKey = `${trStamp.mtimeMs}:${trStamp.size}|${tmStamp.mtimeMs}:${tmStamp.size}`;
   const transcriptRows = readJsonl(transcriptPath);
   const timingEvents = readJsonl(timingPath);
   const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
   const checkpointSteps = hasCheckpointRow
-    ? await fetchCheckpointStepsAndLearnModelMap(convId, { ttlMs: 10_000 })
+    ? await fetchCheckpointStepsAndLearnModelMap(convId, { stampKey, ttlMs: 30_000 })
     : [];
 
   const buckets = buildSessionDailyBuckets(transcriptRows, timingEvents, checkpointSteps);
@@ -1128,7 +1169,7 @@ app.api('/api/telemetry', async (data) => {
     return { conversationId: convId || null, found: false, runs: [], children: [] };
   }
 
-  const mainData = await readSingleConversationTelemetry(convId, { forceTrajectoryRpc: true });
+  const mainData = await readSingleConversationTelemetry(convId);
   if (!mainData) {
     return { conversationId: convId, found: false, runs: [], children: [] };
   }
@@ -1141,7 +1182,7 @@ app.api('/api/telemetry', async (data) => {
   for (const item of extractSubagentsFromTranscript(convId, mainData.transcriptRows)) {
     if (!childMap.has(item.conversationId)) childMap.set(item.conversationId, item);
   }
-  for (const item of await fetchChildConversationsViaRpc(convId)) {
+  for (const item of await fetchChildConversationsViaRpc(convId, mainData.stampKey)) {
     const existing = childMap.get(item.conversationId);
     if (!existing) {
       childMap.set(item.conversationId, item);
@@ -1150,8 +1191,8 @@ app.api('/api/telemetry', async (data) => {
     }
   }
 
-  // 并行拉取主会话与子会话的真实 TTFT（来自 Language Server）
-  const mainTimingPromise = fetchGeneratorTimingViaRpc(convId);
+  // 并行拉取主会话与子会话的真实 TTFT（按文件 stampKey 门控，静止时不打 RPC）
+  const mainTimingPromise = fetchGeneratorTimingViaRpc(convId, mainData.stampKey);
   const rawChildren = await Promise.all(
     Array.from(childMap.values()).map(async (meta) => ({
       meta,
@@ -1162,7 +1203,7 @@ app.api('/api/telemetry', async (data) => {
 
   const [mainRpcTimings, ...childRpcTimings] = await Promise.all([
     mainTimingPromise,
-    ...childEntries.map((x) => fetchGeneratorTimingViaRpc(x.meta.conversationId)),
+    ...childEntries.map((x) => fetchGeneratorTimingViaRpc(x.meta.conversationId, x.childData.stampKey)),
   ]);
   enrichRunsWithRpcTiming(mainData.parsed.runs, mainRpcTimings);
 
