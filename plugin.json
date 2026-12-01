@@ -1,8 +1,9 @@
 {
   "name": "run-telemetry",
-  "displayName": "Run Telemetry",
-  "version": "0.1.0",
-  "description": "Display per-run LLM latency, effective token speed, cache hit/miss status, and 4-part token usage (Input, Output, Cache Read, Total) in the side pane.",
+  "displayName": "RunPulse",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "description": "Real-time AI run telemetry, TTFT & latency tracking, multi-day cost & token trends, and 3-axis context health diagnostics in the Antigravity side pane.",
   "author": {
     "name": "a1398394385",
     "url": "https://github.com/a1398394385"

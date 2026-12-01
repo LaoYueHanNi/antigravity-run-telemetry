@@ -2,19 +2,19 @@
   "command": "node",
   "args": ["main.mjs"],
   "restart_policy": "always",
-  "display_name": "Run Telemetry",
-  "description": "Shows per-run average LLM latency, effective token speed, and 4-item token usage.",
+  "display_name": "RunPulse",
+  "description": "Real-time AI run telemetry, TTFT, multi-day trends, and context health diagnostics.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false
   },
   "ui_config": {
-    "display_name": "Run Telemetry",
+    "display_name": "RunPulse",
     "views": [
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "Telemetry"
+        "title": "RunPulse"
       }
     ]
   }
