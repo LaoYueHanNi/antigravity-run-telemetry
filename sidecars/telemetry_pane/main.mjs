@@ -3,7 +3,7 @@
  * 复用 lib/telemetry.mjs 解析单会话每轮 Agent RUN 与跨会话每日汇总数据。
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, watch } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -51,9 +51,10 @@ const checkpointInFlight = new Map();
 const generatorTimingCache = new Map();
 const generatorMetaInFlight = new Map();
 
-// language_server RPC 并发限流（最多 2 路）与失败冷却熔断（20 秒）
+// language_server RPC 并发限流（最多 2 路）、失败冷却熔断（20 秒）与静置停机阈值（10 分钟）
 const LS_RPC_MAX_CONCURRENCY = 2;
 const LS_RPC_COOLDOWN_MS = 20_000;
+const IDLE_RPC_CUTOFF_MS = 10 * 60 * 1000;
 let lsRpcActive = 0;
 const lsRpcWaiters = [];
 let lsRpcCooldownUntil = 0;
@@ -227,7 +228,11 @@ async function fetchGeneratorMetadata(convId, { stampKey = '', minRefreshMs = 20
       generatorTimingCache.set(convId, { ts: Date.now(), stampKey, items, sessionMap });
       return { items, sessionMap };
     } catch {
-      return cached ? { items: cached.items, sessionMap: cached.sessionMap || {} } : { items: [], sessionMap: {} };
+      const fallback = cached
+        ? { items: cached.items, sessionMap: cached.sessionMap || {} }
+        : { items: [], sessionMap: {} };
+      generatorTimingCache.set(convId, { ts: Date.now(), stampKey, ...fallback });
+      return fallback;
     } finally {
       generatorMetaInFlight.delete(convId);
     }
@@ -239,7 +244,7 @@ async function fetchGeneratorMetadata(convId, { stampKey = '', minRefreshMs = 20
 
 async function fetchCheckpointStepsAndLearnModelMap(convId, { stampKey = '', ttlMs = 5000 } = {}) {
   const cached = checkpointRpcCache.get(convId);
-  if (cached && cached.modelMapVersion === modelMapVersion) {
+  if (cached) {
     const fileUnchanged = stampKey && cached.stampKey === stampKey;
     if (fileUnchanged || Date.now() - cached.ts < ttlMs) {
       return cached.checkpointSteps;
@@ -255,11 +260,11 @@ async function fetchCheckpointStepsAndLearnModelMap(convId, { stampKey = '', ttl
       ]);
       const checkpointSteps = trajRes
         ? parseCheckpointSteps(trajRes, sessionMap, persistedModelMap)
-        : [];
+        : (cached?.checkpointSteps || []);
+      // 即使超时或失败也锁定当前 stampKey，直到文件下次变化再重试，避免死循环重拉
       checkpointRpcCache.set(convId, {
         ts: Date.now(),
-        stampKey: trajRes ? stampKey : '',
-        modelMapVersion,
+        stampKey,
         checkpointSteps,
       });
       return checkpointSteps;
@@ -338,14 +343,15 @@ async function readSingleConversationTelemetry(convId) {
   try { mtimeMs = Math.max(mtimeMs, statSync(transcriptPath).mtimeMs); } catch {}
   try { mtimeMs = Math.max(mtimeMs, statSync(timingPath).mtimeMs); } catch {}
   const stampKey = `${getFileStampKey(transcriptPath)}|${getFileStampKey(timingPath)}`;
+  const isIdleSession = mtimeMs > 0 && (Date.now() - mtimeMs > IDLE_RPC_CUTOFF_MS);
 
   const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
-  const checkpointSteps = hasCheckpointRow
+  const checkpointSteps = hasCheckpointRow && !isIdleSession
     ? await fetchCheckpointStepsAndLearnModelMap(convId, { stampKey })
     : [];
 
   const parsed = parseRuns(transcriptRows, timingEvents, checkpointSteps);
-  return { logsDir, transcriptRows, mtimeMs, stampKey, parsed };
+  return { logsDir, transcriptRows, mtimeMs, stampKey, isIdleSession, parsed };
 }
 
 function extractSwarmMembers(convId) {
@@ -713,17 +719,18 @@ async function getSessionDailyBuckets(convId, logsDir) {
     cached.trMtime === trStamp.mtimeMs &&
     cached.trSize === trStamp.size &&
     cached.tmMtime === tmStamp.mtimeMs &&
-    cached.tmSize === tmStamp.size &&
-    (!cached.hasCheckpointRow || cached.modelMapVersion === modelMapVersion)
+    cached.tmSize === tmStamp.size
   ) {
     return { buckets: cached.buckets, stampKey: `${trStamp.mtimeMs}:${trStamp.size}:${tmStamp.mtimeMs}:${tmStamp.size}` };
   }
 
   const stampKey = `${trStamp.mtimeMs}:${trStamp.size}|${tmStamp.mtimeMs}:${tmStamp.size}`;
+  const lastMtime = Math.max(trStamp.mtimeMs, tmStamp.mtimeMs);
+  const isIdle = lastMtime > 0 && (Date.now() - lastMtime > IDLE_RPC_CUTOFF_MS);
   const transcriptRows = readJsonl(transcriptPath);
   const timingEvents = readJsonl(timingPath);
   const hasCheckpointRow = transcriptRows.some((r) => r.type === 'CHECKPOINT');
-  const checkpointSteps = hasCheckpointRow
+  const checkpointSteps = hasCheckpointRow && !isIdle
     ? await fetchCheckpointStepsAndLearnModelMap(convId, { stampKey, ttlMs: 30_000 })
     : [];
 
@@ -735,7 +742,6 @@ async function getSessionDailyBuckets(convId, logsDir) {
     tmMtime: tmStamp.mtimeMs,
     tmSize: tmStamp.size,
     hasCheckpointRow,
-    modelMapVersion,
     buckets,
   });
   return { buckets, stampKey: `${trStamp.mtimeMs}:${trStamp.size}:${tmStamp.mtimeMs}:${tmStamp.size}` };
@@ -1207,8 +1213,9 @@ app.api('/api/telemetry', async (data) => {
   if (!mainData) {
     return { conversationId: convId, found: false, runs: [], children: [] };
   }
+  ensureConvWatcher(convId, mainData.logsDir);
 
-  // 发现关联的 Swarm / Subagent 子会话（本地文件 + RPC 兜底）
+  // 发现关联的 Swarm / Subagent 子会话（本地文件 + 活跃时 RPC 兜底）
   const childMap = new Map();
   for (const item of extractSwarmMembers(convId)) {
     childMap.set(item.conversationId, item);
@@ -1216,17 +1223,21 @@ app.api('/api/telemetry', async (data) => {
   for (const item of extractSubagentsFromTranscript(convId, mainData.transcriptRows)) {
     if (!childMap.has(item.conversationId)) childMap.set(item.conversationId, item);
   }
-  for (const item of await fetchChildConversationsViaRpc(convId, mainData.stampKey)) {
-    const existing = childMap.get(item.conversationId);
-    if (!existing) {
-      childMap.set(item.conversationId, item);
-    } else if ((!existing.label || existing.label === 'subagent') && item.label && item.label !== 'subagent') {
-      existing.label = item.label;
+  if (!mainData.isIdleSession) {
+    for (const item of await fetchChildConversationsViaRpc(convId, mainData.stampKey)) {
+      const existing = childMap.get(item.conversationId);
+      if (!existing) {
+        childMap.set(item.conversationId, item);
+      } else if ((!existing.label || existing.label === 'subagent') && item.label && item.label !== 'subagent') {
+        existing.label = item.label;
+      }
     }
   }
 
-  // 并行拉取主会话与子会话的真实 TTFT（按文件 stampKey 门控，静止时不打 RPC）
-  const mainTimingPromise = fetchGeneratorTimingViaRpc(convId, mainData.stampKey);
+  // 并行拉取活跃主/子会话的真实 TTFT（静置超过 10 分钟或文件未变时不打 RPC）
+  const mainTimingPromise = mainData.isIdleSession
+    ? Promise.resolve([])
+    : fetchGeneratorTimingViaRpc(convId, mainData.stampKey);
   const rawChildren = await Promise.all(
     Array.from(childMap.values()).map(async (meta) => ({
       meta,
@@ -1237,7 +1248,11 @@ app.api('/api/telemetry', async (data) => {
 
   const [mainRpcTimings, ...childRpcTimings] = await Promise.all([
     mainTimingPromise,
-    ...childEntries.map((x) => fetchGeneratorTimingViaRpc(x.meta.conversationId, x.childData.stampKey)),
+    ...childEntries.map((x) => (
+      x.childData.isIdleSession
+        ? Promise.resolve([])
+        : fetchGeneratorTimingViaRpc(x.meta.conversationId, x.childData.stampKey)
+    )),
   ]);
   enrichRunsWithRpcTiming(mainData.parsed.runs, mainRpcTimings);
 
@@ -1324,6 +1339,84 @@ app.api('/api/task-log', async (data) => {
     return { error: 'failed', message: err.message };
   }
 }, 'POST');
+
+const convWatchers = new Map();
+
+function ensureConvWatcher(convId, logsDir) {
+  if (!convId || !logsDir || !existsSync(logsDir)) return null;
+  const existing = convWatchers.get(convId);
+  if (existing) {
+    existing.lastUsedAt = Date.now();
+    return existing;
+  }
+  const entry = {
+    convId,
+    logsDir,
+    version: 1,
+    waiters: new Set(),
+    debounceTimer: null,
+    watcher: null,
+    lastUsedAt: Date.now(),
+  };
+  try {
+    entry.watcher = watch(logsDir, { persistent: false }, (_ev, filename) => {
+      if (filename && !filename.endsWith('.jsonl')) return;
+      if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = setTimeout(() => {
+        entry.debounceTimer = null;
+        entry.version += 1;
+        for (const wake of entry.waiters) wake(true);
+        entry.waiters.clear();
+      }, 120);
+    });
+    entry.watcher.on('error', () => {});
+  } catch {
+    // 目录监听失败时降级为心跳等待
+  }
+  convWatchers.set(convId, entry);
+  return entry;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [cid, entry] of convWatchers.entries()) {
+    if (entry.waiters.size === 0 && now - entry.lastUsedAt > 60_000) {
+      if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+      try { entry.watcher?.close(); } catch {}
+      convWatchers.delete(cid);
+    }
+  }
+}, 30_000).unref();
+
+app.api('/api/events', async (data) => {
+  const convId = data.conversationId || app.config.conversationId || '';
+  const since = Number(data.since) || 0;
+  if (!convId || !ID_RE.test(convId)) {
+    return { version: since, changed: false };
+  }
+  const logsDir = resolveLogsDir(convId);
+  const entry = logsDir ? ensureConvWatcher(convId, logsDir) : null;
+  if (!entry) {
+    return { version: since, changed: false };
+  }
+  entry.lastUsedAt = Date.now();
+  if (entry.version > since) {
+    return { version: entry.version, changed: true };
+  }
+  const changed = await new Promise((resolve) => {
+    let done = false;
+    const finish = (flag) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      entry.waiters.delete(finish);
+      resolve(flag);
+    };
+    const timer = setTimeout(() => finish(false), 25_000);
+    entry.waiters.add(finish);
+  });
+  return { version: entry.version, changed };
+}, 'GET');
 
 app.run();
 refreshCatalog();

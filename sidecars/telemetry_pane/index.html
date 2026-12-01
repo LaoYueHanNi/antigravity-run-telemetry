@@ -1889,7 +1889,42 @@
       }
     }
 
+    let eventVersion = 0;
+    let eventAbortCtrl = null;
+    let eventLoopRunning = false;
+
+    async function startEventLoop() {
+      if (eventLoopRunning || document.hidden) return;
+      eventLoopRunning = true;
+      try {
+        while (!document.hidden) {
+          eventAbortCtrl = new AbortController();
+          const url = `/api/events?since=${eventVersion}${convId ? '&conversationId=' + encodeURIComponent(convId) : ''}`;
+          const res = await fetch(url, { signal: eventAbortCtrl.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ev = await res.json();
+          if (typeof ev?.version === 'number') eventVersion = ev.version;
+          if (ev?.changed && !document.hidden) {
+            if (activeTab === 'session') await pollSession();
+            else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) await pollDaily();
+          }
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !document.hidden) {
+          setTimeout(() => {
+            eventLoopRunning = false;
+            startEventLoop();
+          }, 5000);
+          return;
+        }
+      } finally {
+        eventAbortCtrl = null;
+        eventLoopRunning = false;
+      }
+    }
+
     pollSession();
+    startEventLoop();
     if (!document.hidden) {
       setTimeout(() => {
         if (!document.hidden) {
@@ -1901,15 +1936,14 @@
         }
       }, 5000);
     }
-    setInterval(() => {
-      if (document.hidden) return;
-      if (activeTab === 'session') pollSession();
-      else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) pollDaily();
-    }, 1500);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        if (eventAbortCtrl) eventAbortCtrl.abort();
+        return;
+      }
       if (activeTab === 'session') pollSession();
       else if (activeTab === 'daily') pollDaily();
+      startEventLoop();
     });
     window.addEventListener('message', (event) => {
       if (event.data?.type === 'theme-change') {
