@@ -51,6 +51,38 @@ const checkpointInFlight = new Map();
 const generatorTimingCache = new Map();
 const generatorMetaInFlight = new Map();
 
+// language_server RPC 并发限流（最多 2 路）与失败冷却熔断（20 秒）
+const LS_RPC_MAX_CONCURRENCY = 2;
+const LS_RPC_COOLDOWN_MS = 20_000;
+let lsRpcActive = 0;
+const lsRpcWaiters = [];
+let lsRpcCooldownUntil = 0;
+
+async function withLsRpcGuard(fn) {
+  if (Date.now() < lsRpcCooldownUntil) {
+    throw new Error('language_server rpc in cooldown');
+  }
+  if (lsRpcActive >= LS_RPC_MAX_CONCURRENCY) {
+    await new Promise((resolve) => lsRpcWaiters.push(resolve));
+    if (Date.now() < lsRpcCooldownUntil) {
+      throw new Error('language_server rpc in cooldown');
+    }
+  }
+  lsRpcActive += 1;
+  try {
+    const res = await fn();
+    lsRpcCooldownUntil = 0;
+    return res;
+  } catch (err) {
+    lsRpcCooldownUntil = Date.now() + LS_RPC_COOLDOWN_MS;
+    throw err;
+  } finally {
+    lsRpcActive -= 1;
+    const next = lsRpcWaiters.shift();
+    if (next) next();
+  }
+}
+
 let persistedModelMap = loadPersistedModelMap();
 let modelMapVersion = 0;
 
@@ -164,7 +196,9 @@ async function fetchGeneratorMetadata(convId, { stampKey = '', minRefreshMs = 20
 
   const job = (async () => {
     try {
-      const res = await lsRequest('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: convId });
+      const res = await withLsRpcGuard(() =>
+        lsRequest('GetCascadeTrajectoryGeneratorMetadata', { cascadeId: convId }),
+      );
       const sessionMap = res ? parseGeneratorModelMap(res) : {};
       mergePersistedModelMap(sessionMap);
 
@@ -217,14 +251,14 @@ async function fetchCheckpointStepsAndLearnModelMap(convId, { stampKey = '', ttl
     try {
       const [{ sessionMap }, trajRes] = await Promise.all([
         fetchGeneratorMetadata(convId, { stampKey }),
-        lsServiceRequest('GetCascadeTrajectory', { cascadeId: convId }).catch(() => null),
+        withLsRpcGuard(() => lsServiceRequest('GetCascadeTrajectory', { cascadeId: convId })).catch(() => null),
       ]);
       const checkpointSteps = trajRes
         ? parseCheckpointSteps(trajRes, sessionMap, persistedModelMap)
         : [];
       checkpointRpcCache.set(convId, {
         ts: Date.now(),
-        stampKey,
+        stampKey: trajRes ? stampKey : '',
         modelMapVersion,
         checkpointSteps,
       });
