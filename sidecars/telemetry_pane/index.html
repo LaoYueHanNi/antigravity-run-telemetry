@@ -1850,7 +1850,7 @@
         const data = await res.json();
         if (activeTab !== 'session') return;
         const latest = data.runs?.[data.runs.length - 1];
-        const hash = `${data.updatedAt}:${selectionMode}:${data.runs?.length || 0}:${latest?.stepCount || 0}:${latest?.outputTokens || 0}:${data.children?.length || 0}:${data.combinedSummary?.totalTokens || 0}:${data.isRunning ? 1 : 0}`;
+        const hash = `${data.updatedAt}:${selectionMode}:${data.runs?.length || 0}:${latest?.stepCount || 0}:${latest?.outputTokens || 0}:${latest?.avgLatencyMs ?? ''}:${latest?.avgTtftMs ?? ''}:${data.children?.length || 0}:${data.combinedSummary?.totalTokens || 0}:${data.combinedSummary?.avgTtftMs ?? ''}:${data.isRunning ? 1 : 0}`;
         if (hash !== lastHash) {
           lastHash = hash;
           render(data);
@@ -1891,40 +1891,54 @@
 
     let eventVersion = 0;
     let eventAbortCtrl = null;
-    let eventLoopRunning = false;
+    let eventLoopGen = 0;
     let retryTimer = null;
 
-    async function startEventLoop() {
-      if (eventLoopRunning || document.hidden) return;
+    function stopEventLoop() {
+      eventLoopGen += 1;
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
-      eventLoopRunning = true;
+      if (eventAbortCtrl) {
+        try { eventAbortCtrl.abort(); } catch {}
+        eventAbortCtrl = null;
+      }
+    }
+
+    async function startEventLoop() {
+      if (document.hidden) return;
+      stopEventLoop();
+      const myGen = eventLoopGen;
       try {
-        while (!document.hidden) {
-          eventAbortCtrl = new AbortController();
+        while (!document.hidden && myGen === eventLoopGen) {
+          const ctrl = new AbortController();
+          eventAbortCtrl = ctrl;
           const curConvId = getConversationId();
           const url = `/api/events?since=${eventVersion}${curConvId ? '&conversationId=' + encodeURIComponent(curConvId) : ''}`;
-          const res = await fetch(url, { signal: eventAbortCtrl.signal });
+          const res = await fetch(url, { signal: ctrl.signal });
+          if (myGen !== eventLoopGen) return;
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const ev = await res.json();
+          if (myGen !== eventLoopGen) return;
           if (typeof ev?.version === 'number') eventVersion = ev.version;
-          if ((ev?.changed || activeTab === 'session') && !document.hidden) {
-            if (activeTab === 'session' && ev?.changed) await pollSession();
-            else if (activeTab === 'daily' && ev?.changed && dailyEndDate >= todayDateStr()) await pollDaily();
+          if (!document.hidden) {
+            if (ev?.changed) {
+              if (activeTab === 'session') await pollSession();
+              else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) await pollDaily();
+            } else if (activeTab === 'session' && lastSessionData?.isRunning) {
+              // 运行中遇到 25s 心跳时做一次兜底同步，静止会话完全不刷
+              await pollSession();
+            }
           }
         }
       } catch (err) {
-        if (err?.name !== 'AbortError' && !document.hidden) {
+        if (err?.name !== 'AbortError' && !document.hidden && myGen === eventLoopGen) {
           retryTimer = setTimeout(() => {
             retryTimer = null;
-            startEventLoop();
+            if (myGen === eventLoopGen && !document.hidden) startEventLoop();
           }, 3000);
         }
-      } finally {
-        eventAbortCtrl = null;
-        eventLoopRunning = false;
       }
     }
 
@@ -1943,7 +1957,7 @@
     }
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
-        if (eventAbortCtrl) eventAbortCtrl.abort();
+        stopEventLoop();
         return;
       }
       if (activeTab === 'session') pollSession();
