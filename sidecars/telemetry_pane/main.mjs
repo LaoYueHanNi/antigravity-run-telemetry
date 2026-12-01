@@ -1245,6 +1245,7 @@ app.api('/api/telemetry', async (data) => {
     })),
   );
   const childEntries = rawChildren.filter((x) => x.childData && x.childData.parsed.runs.length > 0);
+  watchExtraDirsForConv(convId, childEntries.map((x) => x.childData.logsDir));
 
   const [mainRpcTimings, ...childRpcTimings] = await Promise.all([
     mainTimingPromise,
@@ -1342,11 +1343,34 @@ app.api('/api/task-log', async (data) => {
 
 const convWatchers = new Map();
 
+function bumpConvWatcher(entry) {
+  if (!entry) return;
+  if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
+  entry.debounceTimer = setTimeout(() => {
+    entry.debounceTimer = null;
+    entry.version += 1;
+    for (const wake of entry.waiters) wake(true);
+    entry.waiters.clear();
+  }, 120);
+}
+
+function attachDirWatch(entry, dir) {
+  if (!entry || !dir || entry.watchedDirs.has(dir) || !existsSync(dir)) return;
+  try {
+    const w = watch(dir, { persistent: false }, () => bumpConvWatcher(entry));
+    w.on('error', () => {});
+    entry.watchedDirs.set(dir, w);
+  } catch {
+    // 忽略单个目录监听失败
+  }
+}
+
 function ensureConvWatcher(convId, logsDir) {
   if (!convId || !logsDir || !existsSync(logsDir)) return null;
   const existing = convWatchers.get(convId);
   if (existing) {
     existing.lastUsedAt = Date.now();
+    attachDirWatch(existing, logsDir);
     return existing;
   }
   const entry = {
@@ -1355,26 +1379,18 @@ function ensureConvWatcher(convId, logsDir) {
     version: 1,
     waiters: new Set(),
     debounceTimer: null,
-    watcher: null,
+    watchedDirs: new Map(),
     lastUsedAt: Date.now(),
   };
-  try {
-    entry.watcher = watch(logsDir, { persistent: false }, (_ev, filename) => {
-      if (filename && !filename.endsWith('.jsonl')) return;
-      if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
-      entry.debounceTimer = setTimeout(() => {
-        entry.debounceTimer = null;
-        entry.version += 1;
-        for (const wake of entry.waiters) wake(true);
-        entry.waiters.clear();
-      }, 120);
-    });
-    entry.watcher.on('error', () => {});
-  } catch {
-    // 目录监听失败时降级为心跳等待
-  }
+  attachDirWatch(entry, logsDir);
   convWatchers.set(convId, entry);
   return entry;
+}
+
+function watchExtraDirsForConv(convId, dirs) {
+  const entry = convWatchers.get(convId);
+  if (!entry || !Array.isArray(dirs)) return;
+  for (const d of dirs) attachDirWatch(entry, d);
 }
 
 setInterval(() => {
@@ -1382,7 +1398,10 @@ setInterval(() => {
   for (const [cid, entry] of convWatchers.entries()) {
     if (entry.waiters.size === 0 && now - entry.lastUsedAt > 60_000) {
       if (entry.debounceTimer) clearTimeout(entry.debounceTimer);
-      try { entry.watcher?.close(); } catch {}
+      for (const w of entry.watchedDirs.values()) {
+        try { w.close(); } catch {}
+      }
+      entry.watchedDirs.clear();
       convWatchers.delete(cid);
     }
   }
@@ -1392,11 +1411,21 @@ app.api('/api/events', async (data) => {
   const convId = data.conversationId || app.config.conversationId || '';
   const since = Number(data.since) || 0;
   if (!convId || !ID_RE.test(convId)) {
+    await new Promise((r) => setTimeout(r, 5000));
     return { version: since, changed: false };
   }
-  const logsDir = resolveLogsDir(convId);
-  const entry = logsDir ? ensureConvWatcher(convId, logsDir) : null;
+  let logsDir = resolveLogsDir(convId);
+  if (!logsDir) {
+    // 新建会话日志目录尚未创建时等待 2s，避免前端空转死循环
+    await new Promise((r) => setTimeout(r, 2000));
+    logsDir = resolveLogsDir(convId);
+    if (!logsDir) return { version: since, changed: false };
+    ensureConvWatcher(convId, logsDir);
+    return { version: since + 1, changed: true };
+  }
+  const entry = ensureConvWatcher(convId, logsDir);
   if (!entry) {
+    await new Promise((r) => setTimeout(r, 2000));
     return { version: since, changed: false };
   }
   entry.lastUsedAt = Date.now();

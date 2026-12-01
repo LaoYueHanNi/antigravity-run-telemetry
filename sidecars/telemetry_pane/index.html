@@ -1892,30 +1892,35 @@
     let eventVersion = 0;
     let eventAbortCtrl = null;
     let eventLoopRunning = false;
+    let retryTimer = null;
 
     async function startEventLoop() {
       if (eventLoopRunning || document.hidden) return;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       eventLoopRunning = true;
       try {
         while (!document.hidden) {
           eventAbortCtrl = new AbortController();
-          const url = `/api/events?since=${eventVersion}${convId ? '&conversationId=' + encodeURIComponent(convId) : ''}`;
+          const curConvId = getConversationId();
+          const url = `/api/events?since=${eventVersion}${curConvId ? '&conversationId=' + encodeURIComponent(curConvId) : ''}`;
           const res = await fetch(url, { signal: eventAbortCtrl.signal });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const ev = await res.json();
           if (typeof ev?.version === 'number') eventVersion = ev.version;
-          if (ev?.changed && !document.hidden) {
-            if (activeTab === 'session') await pollSession();
-            else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) await pollDaily();
+          if ((ev?.changed || activeTab === 'session') && !document.hidden) {
+            if (activeTab === 'session' && ev?.changed) await pollSession();
+            else if (activeTab === 'daily' && ev?.changed && dailyEndDate >= todayDateStr()) await pollDaily();
           }
         }
       } catch (err) {
         if (err?.name !== 'AbortError' && !document.hidden) {
-          setTimeout(() => {
-            eventLoopRunning = false;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
             startEventLoop();
-          }, 5000);
-          return;
+          }, 3000);
         }
       } finally {
         eventAbortCtrl = null;
