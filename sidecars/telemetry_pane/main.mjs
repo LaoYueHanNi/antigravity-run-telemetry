@@ -219,6 +219,7 @@ async function fetchGeneratorMetadata(convId, { stampKey = '', minRefreshMs = 20
         items.push({
           stepIndices,
           ttftMs: ttftMs !== null && ttftMs > 0 ? ttftMs : null,
+          streamingMs: streamingMs !== null && streamingMs > 0 ? streamingMs : null,
           totalMs: totalMs > 0 ? totalMs : null,
           inputTokens: Number(usage?.inputTokens) || 0,
           outputTokens: Number(usage?.outputTokens) || 0,
@@ -515,11 +516,23 @@ function enrichRunsWithRpcTiming(runs, rpcTimings) {
     if (item.ttftMs !== null) {
       target.ttftMs = item.ttftMs;
     }
+    if (item.streamingMs !== null) {
+      target.streamingMs = item.streamingMs;
+    }
     if (target.latencyMs === null && item.totalMs !== null) {
       target.latencyMs = item.totalMs;
       target.tps = item.totalMs > 0
         ? Number(((target.outputTokens / item.totalMs) * 1000).toFixed(1))
         : null;
+    }
+    const genMs = target.streamingMs ?? (
+      target.latencyMs !== null && target.ttftMs !== null && target.latencyMs > target.ttftMs
+        ? target.latencyMs - target.ttftMs
+        : null
+    );
+    if (genMs !== null && genMs > 0) {
+      target.streamingMs = genMs;
+      target.genTps = Number(((target.outputTokens / genMs) * 1000).toFixed(1));
     }
   }
 

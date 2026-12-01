@@ -502,8 +502,108 @@
       font-size: 12px;
       transition: background 0.12s ease;
     }
+    .step-row.clickable {
+      cursor: pointer;
+    }
+    .step-row.expanded {
+      background: var(--rt-surface-hover);
+    }
     .step-row:hover {
       background: var(--rt-surface-hover);
+    }
+    .step-detail {
+      margin-top: 4px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(127, 127, 127, 0.07);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 11px;
+    }
+    :root[data-theme="dark"] .step-detail {
+      background: rgba(255, 255, 255, 0.045);
+    }
+    .step-detail-bar {
+      display: flex;
+      height: 5px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(127, 127, 127, 0.16);
+      gap: 1px;
+    }
+    .step-bar-ttft {
+      background: var(--rt-c-in);
+      height: 100%;
+    }
+    .step-bar-gen {
+      background: var(--rt-c-out);
+      height: 100%;
+    }
+    .step-detail-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-family: var(--rt-mono);
+      font-size: 10.5px;
+      color: var(--rt-muted);
+    }
+    .step-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .step-action-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--rt-surface);
+      font-family: var(--rt-mono);
+      font-size: 10px;
+      max-width: 100%;
+      overflow: hidden;
+    }
+    .step-action-name {
+      color: var(--rt-text);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .step-action-target {
+      color: var(--rt-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .step-cost-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+      font-family: var(--rt-mono);
+      font-size: 10.5px;
+    }
+    .step-cost-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .step-cost-k {
+      color: var(--rt-muted);
+      font-size: 9.5px;
+    }
+    .step-cost-v {
+      color: var(--rt-text);
+      font-weight: 600;
+    }
+    .step-saved {
+      color: var(--rt-live);
+      font-weight: 600;
+    }
+    :root[data-theme="dark"] .step-saved {
+      color: #86efac;
     }
     .step-top {
       display: flex;
@@ -874,6 +974,14 @@
         gran_1d: '按天',
         gran_7d: '7天',
         gran_30d: '30天',
+        stepTtft: '首字 {val}',
+        stepGen: '生成 {val}',
+        stepPureSpeed: '纯输出 {val}',
+        stepTotalLat: '总耗时 {val}',
+        stepSaved: '缓存省 {val}',
+        stepThinkChars: '思考 {n} 字',
+        stepReplyChars: '正文 {n} 字',
+        stepTier: '档位 {tier}',
       },
       en: {
         loading: 'Loading run telemetry…',
@@ -933,6 +1041,14 @@
         gran_1d: '1d',
         gran_7d: '7d',
         gran_30d: '30d',
+        stepTtft: 'TTFT {val}',
+        stepGen: 'Gen {val}',
+        stepPureSpeed: 'Stream {val}',
+        stepTotalLat: 'Total {val}',
+        stepSaved: 'Saved {val}',
+        stepThinkChars: 'Think {n}',
+        stepReplyChars: 'Reply {n}',
+        stepTier: 'Tier {tier}',
       },
     };
 
@@ -953,6 +1069,7 @@
     let selectionMode = 'all'; // 'all' | 'main' | 'subagents'
     let lastSessionData = null;
     const cardToggleState = new Map();
+    const expandedStepKeys = new Set();
     let lastHash = '';
     let dailyStartDate = todayDateStr();
     let dailyEndDate = todayDateStr();
@@ -1310,10 +1427,97 @@
       `;
     }
 
+    function renderStepDetailHtml(s) {
+      const blocks = [];
+
+      const ttft = s.ttftMs > 0 ? s.ttftMs : 0;
+      const gen = s.streamingMs > 0
+        ? s.streamingMs
+        : (s.latencyMs > 0 && ttft > 0 && s.latencyMs > ttft ? s.latencyMs - ttft : 0);
+      const barTotal = ttft + gen;
+      if (barTotal > 0 || s.latencyMs > 0) {
+        let barHtml = '';
+        const parts = [];
+        if (ttft > 0 && gen > 0) {
+          const ttftPct = Math.max(4, Math.min(96, Math.round((ttft / barTotal) * 100)));
+          barHtml = `
+            <div class="step-detail-bar">
+              <div class="step-bar-ttft" style="width:${ttftPct}%"></div>
+              <div class="step-bar-gen" style="width:${100 - ttftPct}%"></div>
+            </div>
+          `;
+          parts.push(t('stepTtft', { val: fmtMsPlain(ttft) }));
+          parts.push(t('stepGen', { val: fmtMsPlain(gen) }));
+        } else if (ttft > 0) {
+          barHtml = `<div class="step-detail-bar"><div class="step-bar-ttft" style="width:100%"></div></div>`;
+          parts.push(t('stepTtft', { val: fmtMsPlain(ttft) }));
+        } else {
+          barHtml = `<div class="step-detail-bar"><div class="step-bar-gen" style="width:100%"></div></div>`;
+          parts.push(t('stepTotalLat', { val: fmtMsPlain(s.latencyMs) }));
+        }
+        const pureSpeedStr = s.genTps > 0 ? t('stepPureSpeed', { val: `${s.genTps} t/s` }) : '';
+        blocks.push(`
+          ${barHtml}
+          <div class="step-detail-line">
+            <span>${escapeHtml(parts.join(' · '))}</span>
+            ${pureSpeedStr ? `<span>${escapeHtml(pureSpeedStr)}</span>` : ''}
+          </div>
+        `);
+      }
+
+      const actions = Array.isArray(s.actions) ? s.actions : [];
+      const hasChars = s.thinkingChars > 0 || s.replyChars > 0;
+      if (actions.length > 0 || hasChars) {
+        const chips = actions.map((a) => `
+          <span class="step-action-chip" title="${escapeHtml(a.target ? `${a.name}: ${a.target}` : a.name)}">
+            <span class="step-action-name">${escapeHtml(a.name)}</span>
+            ${a.target ? `<span class="step-action-target">${escapeHtml(a.target)}</span>` : ''}
+          </span>
+        `).join('');
+        const textMeta = [
+          s.thinkingChars > 0 ? t('stepThinkChars', { n: fmtNum(s.thinkingChars) }) : '',
+          s.replyChars > 0 ? t('stepReplyChars', { n: fmtNum(s.replyChars) }) : '',
+        ].filter(Boolean).join(' · ');
+        blocks.push(`
+          <div class="step-actions">
+            ${chips}
+            ${textMeta ? `<span class="step-action-chip"><span class="step-action-target">${escapeHtml(textMeta)}</span></span>` : ''}
+          </div>
+        `);
+      }
+
+      const cd = s.costDetail;
+      if (cd) {
+        const fmtSub = (v) => (v > 0 ? (fmtUsdInline(v) || '$0.0000') : '$0');
+        blocks.push(`
+          <div class="step-cost-grid">
+            <div class="step-cost-cell"><span class="step-cost-k">${escapeHtml(t('tokIn'))}</span><span class="step-cost-v">${escapeHtml(fmtSub(cd.inputUsd))}</span></div>
+            <div class="step-cost-cell"><span class="step-cost-k">${escapeHtml(t('tokCache'))}</span><span class="step-cost-v">${escapeHtml(fmtSub(cd.cacheReadUsd))}</span></div>
+            <div class="step-cost-cell"><span class="step-cost-k">${escapeHtml(t('tokOut'))}</span><span class="step-cost-v">${escapeHtml(fmtSub(cd.outputUsd))}</span></div>
+          </div>
+          <div class="step-detail-line">
+            <span class="${cd.savedUsd > 0 ? 'step-saved' : ''}">${cd.savedUsd > 0 ? escapeHtml(t('stepSaved', { val: fmtUsdInline(cd.savedUsd) || '$0' })) : ''}</span>
+            <span>${escapeHtml(s.model)}${cd.tierLabel ? ` · ${escapeHtml(t('stepTier', { tier: cd.tierLabel }))}` : ''}${s.stepIndex !== null && s.stepIndex !== undefined ? ` #${s.stepIndex}` : ''}</span>
+          </div>
+        `);
+      } else {
+        blocks.push(`
+          <div class="step-detail-line">
+            <span></span>
+            <span>${escapeHtml(s.model)}${s.stepIndex !== null && s.stepIndex !== undefined ? ` #${s.stepIndex}` : ''}</span>
+          </div>
+        `);
+      }
+
+      return `<div class="step-detail">${blocks.join('')}</div>`;
+    }
+
     function renderRunBlockHtml(r, badgeText, cardKey, defaultExpanded) {
       const reversedSteps = (r.steps || []).slice().reverse();
       const isExpanded = cardToggleState.has(cardKey) ? cardToggleState.get(cardKey) : defaultExpanded;
-      const stepsHtml = isExpanded ? reversedSteps.map(s => {
+      const stepsHtml = isExpanded ? reversedSteps.map((s, revIdx) => {
+        const stepKey = `${cardKey}:${s.stepIndex ?? revIdx}:${s.createdAt ?? revIdx}`;
+        const isStepOpen = expandedStepKeys.has(stepKey);
         const lat = s.latencyMs !== null ? fmtMsPlain(s.latencyMs) : '—';
         const tps = s.tps !== null ? `${s.tps} t/s` : '—';
         const stepCostStr = fmtUsdInline(s.costUsd);
@@ -1333,7 +1537,7 @@
             : `<span class="cache-pill hit">${escapeHtml(t('cacheHit', { pct: hitPct }))}</span>`;
         const startHms = fmtTimeHMS(s.startedAt || s.createdAt);
         return `
-          <div class="step-row">
+          <div class="step-row clickable ${isStepOpen ? 'expanded' : ''}" data-step-key="${escapeHtml(stepKey)}">
             <div class="step-top">
               <div class="step-title">
                 <span class="step-model" title="${escapeHtml(s.model)}">${escapeHtml(s.displayName || s.baseModel || s.model)}</span>
@@ -1353,6 +1557,7 @@
               </div>
               <span class="step-tok">${tok}</span>
             </div>
+            ${isStepOpen ? renderStepDetailHtml(s) : ''}
           </div>
         `;
       }).join('') : '';
@@ -1490,6 +1695,17 @@
           if (!key) return;
           const cur = cardToggleState.has(key) ? cardToggleState.get(key) : defExp;
           cardToggleState.set(key, !cur);
+          if (lastSessionData) render(lastSessionData);
+        });
+      });
+      document.querySelectorAll('.step-row.clickable').forEach(rowEl => {
+        rowEl.addEventListener('click', (e) => {
+          if (e.target && e.target.closest('.step-detail')) return;
+          if (window.getSelection && window.getSelection().toString()) return;
+          const key = rowEl.getAttribute('data-step-key');
+          if (!key) return;
+          if (expandedStepKeys.has(key)) expandedStepKeys.delete(key);
+          else expandedStepKeys.add(key);
           if (lastSessionData) render(lastSessionData);
         });
       });
