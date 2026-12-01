@@ -1141,8 +1141,17 @@
     let dailyTrendMetric = 'costUsd';
     const dailyClientCache = new Map();
     let dailyAbortCtrl = null;
-    let lastQuotaData = null;
-    let quotaFetchedAt = 0;
+    const QUOTA_STORAGE_KEY = 'runpulse.geminiQuota.v1';
+    let lastQuotaData = (() => {
+      try {
+        const raw = localStorage.getItem(QUOTA_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed && parsed.available ? parsed : null;
+      } catch {
+        return null;
+      }
+    })();
+    let quotaFetchedAt = lastQuotaData?.fetchedAt || 0;
 
     function todayDateStr() {
       const d = new Date();
@@ -1322,15 +1331,40 @@
       });
     }
 
+    function applyQuotaData(data) {
+      if (!data || !data.available) return;
+      const incomingTs = Number(data.fetchedAt) || 0;
+      const currentTs = Number(lastQuotaData?.fetchedAt) || 0;
+      if (lastQuotaData && incomingTs > 0 && incomingTs < currentTs) return;
+      lastQuotaData = data;
+      quotaFetchedAt = incomingTs || Date.now();
+      try {
+        localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(data));
+      } catch {}
+      updateQuotaStripDom();
+    }
+
+    window.addEventListener('storage', (e) => {
+      if (e.key !== QUOTA_STORAGE_KEY || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (parsed && parsed.available) {
+          lastQuotaData = parsed;
+          quotaFetchedAt = Number(parsed.fetchedAt) || Date.now();
+          updateQuotaStripDom();
+        }
+      } catch {}
+    });
+
     async function fetchQuota(force = false) {
       try {
         const res = await fetch(force ? '/api/quota?force=1' : '/api/quota');
         if (!res.ok) return;
         const data = await res.json();
-        quotaFetchedAt = Date.now();
         if (data && data.available) {
-          lastQuotaData = data;
-          updateQuotaStripDom();
+          applyQuotaData(data);
+        } else {
+          quotaFetchedAt = Date.now();
         }
       } catch {
         // 忽略短暂限额拉取失败

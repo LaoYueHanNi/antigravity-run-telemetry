@@ -28,6 +28,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DATA_DIR = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(__dirname, '.data');
 const MODEL_MAP_PATH = join(DATA_DIR, 'antigravity-model-map.json');
 const DAILY_BUCKETS_CACHE_PATH = join(DATA_DIR, 'daily-buckets-v2.json');
+const QUOTA_CACHE_PATH = join(DATA_DIR, 'gemini-quota-cache.json');
 const MAX_TRAJECTORY_BYTES = 32 * 1024 * 1024;
 
 // 会话级增量缓存：key = logsDir -> { transcriptPath, trMtime, trSize, tmMtime, tmSize, hasCheckpointRow, modelMapVersion, buckets }
@@ -1462,8 +1463,37 @@ app.api('/api/events', async (data) => {
 
 const QUOTA_CACHE_TTL_MS = 60_000;
 const QUOTA_MIN_FORCE_MS = 10_000;
-let quotaCache = { ts: 0, data: null };
+let quotaCache = { ts: 0, mtimeMs: 0, data: null };
 let quotaInFlight = null;
+
+function loadGlobalQuotaCache() {
+  if (!existsSync(QUOTA_CACHE_PATH)) return quotaCache.data;
+  try {
+    const st = statSync(QUOTA_CACHE_PATH);
+    if (quotaCache.data && st.mtimeMs === quotaCache.mtimeMs) {
+      return quotaCache.data;
+    }
+    const parsed = JSON.parse(readFileSync(QUOTA_CACHE_PATH, 'utf-8'));
+    if (parsed && typeof parsed === 'object' && parsed.available) {
+      const ts = Number(parsed.fetchedAt) || st.mtimeMs || Date.now();
+      quotaCache = { ts, mtimeMs: st.mtimeMs, data: parsed };
+      return parsed;
+    }
+  } catch {
+    // 忽略损坏的全局限额缓存文件
+  }
+  return quotaCache.data;
+}
+
+function saveGlobalQuotaCache(data) {
+  try {
+    writeJsonAtomic(QUOTA_CACHE_PATH, data);
+    const st = statSync(QUOTA_CACHE_PATH);
+    quotaCache = { ts: data.fetchedAt || Date.now(), mtimeMs: st.mtimeMs, data };
+  } catch {
+    quotaCache = { ts: data.fetchedAt || Date.now(), mtimeMs: quotaCache.mtimeMs, data };
+  }
+}
 
 function parseGeminiQuotaBucket(bucket) {
   if (!bucket || typeof bucket !== 'object') return null;
@@ -1480,8 +1510,9 @@ function parseGeminiQuotaBucket(bucket) {
 async function getGeminiPlanQuota({ force = false } = {}) {
   const now = Date.now();
   const ttl = force ? QUOTA_MIN_FORCE_MS : QUOTA_CACHE_TTL_MS;
-  if (quotaCache.data && now - quotaCache.ts < ttl) {
-    return quotaCache.data;
+  const cached = loadGlobalQuotaCache();
+  if (cached && now - (Number(cached.fetchedAt) || quotaCache.ts) < ttl) {
+    return cached;
   }
   if (quotaInFlight) return quotaInFlight;
 
@@ -1508,12 +1539,12 @@ async function getGeminiPlanQuota({ force = false } = {}) {
         fetchedAt: Date.now(),
       };
       if (data.available) {
-        quotaCache = { ts: Date.now(), data };
+        saveGlobalQuotaCache(data);
         return data;
       }
-      return quotaCache.data || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
+      return cached || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
     } catch {
-      return quotaCache.data || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
+      return cached || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
     } finally {
       quotaInFlight = null;
     }
