@@ -317,19 +317,35 @@
       gap: 8px;
     }
     .grid-3 .card {
-      padding: 10px 11px;
+      container-type: inline-size;
+      min-width: 0;
+      overflow: hidden;
+      padding: 10px 10px;
     }
     .grid-3 .kpi-label {
+      font-size: clamp(9.5px, 11.5cqi, 11px);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .grid-3 .kpi-value {
-      font-size: 17px;
+      font-size: clamp(11px, 17.5cqi, 17px);
+      line-height: 1.25;
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .grid-3 .kpi-unit {
-      font-size: 11px;
+      font-size: clamp(8.5px, 10.5cqi, 11px);
+      margin-left: 2px;
+    }
+    @media (max-width: 320px) {
+      .grid-3 {
+        gap: 6px;
+      }
+      .grid-3 .card {
+        padding: 8px 8px;
+      }
     }
     .card {
       background: var(--rt-surface);
