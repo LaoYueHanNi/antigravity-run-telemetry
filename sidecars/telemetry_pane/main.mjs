@@ -1460,5 +1460,72 @@ app.api('/api/events', async (data) => {
   return { version: entry.version, changed };
 }, 'GET');
 
+const QUOTA_CACHE_TTL_MS = 60_000;
+const QUOTA_MIN_FORCE_MS = 10_000;
+let quotaCache = { ts: 0, data: null };
+let quotaInFlight = null;
+
+function parseGeminiQuotaBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const fracRaw = Number(bucket.remainingFraction);
+  const remainingFraction = Number.isFinite(fracRaw) ? Math.max(0, Math.min(1, fracRaw)) : null;
+  if (remainingFraction === null) return null;
+  return {
+    remainingFraction,
+    remainingPct: Number((remainingFraction * 100).toFixed(1)),
+    resetTime: typeof bucket.resetTime === 'string' ? bucket.resetTime : null,
+  };
+}
+
+async function getGeminiPlanQuota({ force = false } = {}) {
+  const now = Date.now();
+  const ttl = force ? QUOTA_MIN_FORCE_MS : QUOTA_CACHE_TTL_MS;
+  if (quotaCache.data && now - quotaCache.ts < ttl) {
+    return quotaCache.data;
+  }
+  if (quotaInFlight) return quotaInFlight;
+
+  quotaInFlight = (async () => {
+    try {
+      const resp = await withLsRpcGuard(() =>
+        lsRequest('RetrieveUserQuotaSummary', {
+          metadata: { ideName: 'antigravity', extensionName: 'antigravity' },
+        }),
+      );
+      const groups = Array.isArray(resp?.response?.groups) ? resp.response.groups : [];
+      const geminiGroup =
+        groups.find((g) => Array.isArray(g?.buckets) && g.buckets.some((b) => String(b?.bucketId || '').startsWith('gemini-'))) ||
+        groups.find((g) => /gemini/i.test(String(g?.displayName || '')) && !/claude|gpt|3p/i.test(String(g?.displayName || '')));
+
+      const buckets = Array.isArray(geminiGroup?.buckets) ? geminiGroup.buckets : [];
+      const b5h = buckets.find((b) => b?.bucketId === 'gemini-5h' || b?.window === '5h');
+      const bWeekly = buckets.find((b) => b?.bucketId === 'gemini-weekly' || b?.window === 'weekly');
+
+      const data = {
+        available: Boolean(b5h || bWeekly),
+        fiveHour: parseGeminiQuotaBucket(b5h),
+        weekly: parseGeminiQuotaBucket(bWeekly),
+        fetchedAt: Date.now(),
+      };
+      if (data.available) {
+        quotaCache = { ts: Date.now(), data };
+        return data;
+      }
+      return quotaCache.data || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
+    } catch {
+      return quotaCache.data || { available: false, fiveHour: null, weekly: null, fetchedAt: Date.now() };
+    } finally {
+      quotaInFlight = null;
+    }
+  })();
+
+  return quotaInFlight;
+}
+
+app.api('/api/quota', async (data) => {
+  const force = data?.force === '1' || data?.force === true;
+  return await getGeminiPlanQuota({ force });
+}, 'GET');
+
 app.run();
 refreshCatalog();

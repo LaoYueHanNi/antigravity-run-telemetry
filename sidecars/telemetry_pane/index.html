@@ -83,8 +83,80 @@
       padding: 14px 0 0;
       gap: 10px;
     }
+    .wrap.is-context .quota-strip,
     .wrap.is-context .nav-tabs {
       margin: 0 14px;
+    }
+
+    .quota-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .quota-card {
+      container-type: inline-size;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--rt-surface);
+      border: 1px solid var(--rt-border);
+      border-radius: 9px;
+      padding: 7px 10px;
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .quota-card:hover {
+      background: var(--rt-surface-hover);
+    }
+    .quota-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .quota-name {
+      font-size: clamp(10px, 9cqi, 11px);
+      font-weight: 600;
+      color: var(--rt-muted);
+      white-space: nowrap;
+    }
+    .quota-pct {
+      font-family: var(--rt-mono);
+      font-size: clamp(11px, 11cqi, 13px);
+      font-weight: 700;
+      color: var(--rt-text);
+      white-space: nowrap;
+    }
+    .quota-pct.mid { color: #d97706; }
+    .quota-pct.low { color: #dc2626; }
+    :root[data-theme="dark"] .quota-pct.mid { color: #fcd34d; }
+    :root[data-theme="dark"] .quota-pct.low { color: #fca5a5; }
+    .quota-bar {
+      height: 3px;
+      border-radius: 999px;
+      background: var(--rt-border);
+      overflow: hidden;
+      margin: 5px 0 4px;
+    }
+    .quota-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--rt-c-out);
+      transition: width 0.25s ease;
+    }
+    .quota-fill.mid { background: #f59e0b; }
+    .quota-fill.low { background: #ef4444; }
+    .quota-reset {
+      font-family: var(--rt-mono);
+      font-size: clamp(9px, 8.2cqi, 10px);
+      color: var(--rt-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    @media (max-width: 320px) {
+      .quota-strip { gap: 6px; }
+      .quota-card { padding: 6px 8px; }
     }
 
     .nav-tabs {
@@ -965,6 +1037,10 @@
         stepThinkChars: '思考 {n} 字',
         stepReplyChars: '正文 {n} 字',
         stepTier: '档位 {tier}',
+        quota5h: '5H 限额',
+        quotaWeekly: '周限额',
+        quotaFull: '满额',
+        quotaResetAt: '{cd} · {at}',
       },
       en: {
         loading: 'Loading run telemetry…',
@@ -1032,6 +1108,10 @@
         stepThinkChars: 'Think {n}',
         stepReplyChars: 'Reply {n}',
         stepTier: 'Tier {tier}',
+        quota5h: '5H Quota',
+        quotaWeekly: 'Weekly',
+        quotaFull: 'Full',
+        quotaResetAt: '{cd} · {at}',
       },
     };
 
@@ -1061,6 +1141,8 @@
     let dailyTrendMetric = 'costUsd';
     const dailyClientCache = new Map();
     let dailyAbortCtrl = null;
+    let lastQuotaData = null;
+    let quotaFetchedAt = 0;
 
     function todayDateStr() {
       const d = new Date();
@@ -1170,8 +1252,94 @@
       return `<span class="tok-chip ${kind}" title="${label}">${TOK_ICONS[kind]}<span>${fmtNum(value)}</span></span>`;
     }
 
+    function formatQuotaReset(bucket, isWeekly) {
+      if (!bucket) return '—';
+      if (!bucket.resetTime) return t('quotaFull');
+      const targetMs = Date.parse(bucket.resetTime);
+      if (Number.isNaN(targetMs)) return '—';
+      const diffMs = targetMs - Date.now();
+      if (diffMs <= 0) return t('quotaFull');
+      const totalMins = Math.max(1, Math.floor(diffMs / 60_000));
+      const days = Math.floor(totalMins / (24 * 60));
+      const hours = Math.floor((totalMins % (24 * 60)) / 60);
+      const mins = totalMins % 60;
+      const cd = days > 0 ? `${days}d${hours}h` : (hours > 0 ? `${hours}h${mins}m` : `${mins}m`);
+      const d = new Date(targetMs);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const at = isWeekly
+        ? `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`
+        : `${hh}:${mm}`;
+      return t('quotaResetAt', { cd, at });
+    }
+
+    function renderQuotaCardHtml(label, bucket, isWeekly) {
+      if (!bucket) return '';
+      const pct = Math.max(0, Math.min(100, Number(bucket.remainingPct ?? 0)));
+      const cls = pct <= 20 ? 'low' : (pct <= 50 ? 'mid' : '');
+      const resetText = formatQuotaReset(bucket, isWeekly);
+      return `
+        <div class="quota-card" data-quota-refresh="1">
+          <div class="quota-top">
+            <span class="quota-name">${escapeHtml(label)}</span>
+            <span class="quota-pct ${cls}">${pct}%</span>
+          </div>
+          <div class="quota-bar"><div class="quota-fill ${cls}" style="width:${pct}%"></div></div>
+          <div class="quota-reset" title="${escapeHtml(resetText)}">${escapeHtml(resetText)}</div>
+        </div>
+      `;
+    }
+
+    function renderQuotaStripHtml() {
+      if (!lastQuotaData || !lastQuotaData.available) return '';
+      const cards = [
+        renderQuotaCardHtml(t('quota5h'), lastQuotaData.fiveHour, false),
+        renderQuotaCardHtml(t('quotaWeekly'), lastQuotaData.weekly, true),
+      ].filter(Boolean).join('');
+      if (!cards) return '';
+      return `<div id="quota-strip" class="quota-strip">${cards}</div>`;
+    }
+
+    function updateQuotaStripDom() {
+      const nextHtml = renderQuotaStripHtml();
+      const existing = document.getElementById('quota-strip');
+      if (!nextHtml) {
+        if (existing) existing.remove();
+        return;
+      }
+      if (existing) {
+        existing.outerHTML = nextHtml;
+      } else {
+        const navEl = $app.querySelector('.nav-tabs');
+        if (navEl) navEl.insertAdjacentHTML('beforebegin', nextHtml);
+      }
+      bindQuotaEvents();
+    }
+
+    function bindQuotaEvents() {
+      document.querySelectorAll('.quota-card[data-quota-refresh]').forEach((el) => {
+        el.addEventListener('click', () => fetchQuota(true));
+      });
+    }
+
+    async function fetchQuota(force = false) {
+      try {
+        const res = await fetch(force ? '/api/quota?force=1' : '/api/quota');
+        if (!res.ok) return;
+        const data = await res.json();
+        quotaFetchedAt = Date.now();
+        if (data && data.available) {
+          lastQuotaData = data;
+          updateQuotaStripDom();
+        }
+      } catch {
+        // 忽略短暂限额拉取失败
+      }
+    }
+
     function renderNavBarHtml() {
       return `
+        ${renderQuotaStripHtml()}
         <div class="nav-tabs" role="tablist">
           <button type="button" class="nav-tab ${activeTab === 'session' ? 'active' : ''}" data-tab="session">${escapeHtml(t('navSession'))}</button>
           <button type="button" class="nav-tab ${activeTab === 'daily' ? 'active' : ''}" data-tab="daily">${escapeHtml(t('navDaily'))}</button>
@@ -1264,6 +1432,7 @@
     }
 
     function bindNavBar() {
+      bindQuotaEvents();
       document.querySelectorAll('.nav-tab').forEach(btn => {
         btn.addEventListener('click', () => {
           const next = btn.getAttribute('data-tab');
@@ -2145,6 +2314,7 @@
             if (ev?.changed) {
               if (activeTab === 'session') await pollSession();
               else if (activeTab === 'daily' && dailyEndDate >= todayDateStr()) await pollDaily();
+              if (Date.now() - quotaFetchedAt > 15_000) fetchQuota(true);
             } else if (activeTab === 'session' && lastSessionData?.isRunning) {
               // 运行中遇到 25s 心跳时做一次兜底同步，静止会话完全不刷
               await pollSession();
@@ -2162,7 +2332,16 @@
     }
 
     pollSession();
+    fetchQuota(false);
     startEventLoop();
+    setInterval(() => {
+      if (document.hidden) return;
+      if (Date.now() - quotaFetchedAt >= 60_000) {
+        fetchQuota(false);
+      } else if (lastQuotaData?.available) {
+        updateQuotaStripDom();
+      }
+    }, 60_000);
     if (!document.hidden) {
       setTimeout(() => {
         if (!document.hidden) {
@@ -2181,6 +2360,7 @@
       }
       if (activeTab === 'session') pollSession();
       else if (activeTab === 'daily') pollDaily();
+      if (Date.now() - quotaFetchedAt > 15_000) fetchQuota(false);
       startEventLoop();
     });
     window.addEventListener('message', (event) => {
