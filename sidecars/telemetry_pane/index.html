@@ -772,6 +772,50 @@
       background: rgba(74, 222, 128, 0.12);
       border-color: rgba(74, 222, 128, 0.28);
     }
+    .cache-pill-inline {
+      display: none;
+      padding: 1px 7px;
+      line-height: 1.25;
+    }
+    .wrap.wrap-steps .cache-pill-top {
+      display: none;
+    }
+    .wrap.wrap-steps .cache-pill-inline {
+      display: inline-flex;
+    }
+    .think-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      font-family: var(--rt-mono);
+      flex-shrink: 0;
+      color: #6d28d9;
+      background: rgba(139, 92, 246, 0.1);
+      border: 1px solid rgba(139, 92, 246, 0.24);
+    }
+    .think-pill.medium {
+      color: #2563eb;
+      background: rgba(59, 130, 246, 0.1);
+      border-color: rgba(59, 130, 246, 0.24);
+    }
+    .think-pill.low, .think-pill.minimal, .think-pill.none, .think-pill.off {
+      color: var(--rt-muted);
+      background: var(--rt-surface-hover);
+      border-color: var(--rt-border);
+    }
+    :root[data-theme="dark"] .think-pill {
+      color: #c4b5fd;
+      background: rgba(167, 139, 250, 0.14);
+      border-color: rgba(167, 139, 250, 0.3);
+    }
+    :root[data-theme="dark"] .think-pill.medium {
+      color: #93c5fd;
+      background: rgba(96, 165, 250, 0.14);
+      border-color: rgba(96, 165, 250, 0.3);
+    }
     .agent-pill {
       display: inline-flex;
       align-items: center;
@@ -1261,6 +1305,11 @@
       return `<span class="tok-chip ${kind}" title="${label}">${TOK_ICONS[kind]}<span>${fmtNum(value)}</span></span>`;
     }
 
+    function thinkingPillHtml(level) {
+      if (!level) return '';
+      return `<span class="think-pill ${escapeHtml(level)}">${escapeHtml(level)}</span>`;
+    }
+
     function formatQuotaReset(bucket, isWeekly) {
       if (!bucket) return '—';
       if (!bucket.resetTime) return t('quotaFull');
@@ -1711,22 +1760,26 @@
         const hitPct = cacheDenom > 0 ? Math.round((s.cacheReadTokens / cacheDenom) * 100) : 0;
         const isFullMiss = s.cacheReadTokens === 0 && s.inputTokens > 0;
         const isPartialMiss = !isFullMiss && hitPct < 50 && s.inputTokens > 0;
-        const pillHtml = isFullMiss
-          ? `<span class="cache-pill miss">${escapeHtml(t('cacheMiss'))}</span>`
+        const pillVariant = isFullMiss ? 'miss' : (isPartialMiss ? 'warn' : 'hit');
+        const pillText = isFullMiss
+          ? t('cacheMiss')
           : isPartialMiss
-            ? `<span class="cache-pill warn">${escapeHtml(t('cacheWarn', { pct: hitPct }))}</span>`
-            : `<span class="cache-pill hit">${escapeHtml(t('cacheHit', { pct: hitPct }))}</span>`;
+            ? t('cacheWarn', { pct: hitPct })
+            : t('cacheHit', { pct: hitPct });
+        const pillTopHtml = `<span class="cache-pill cache-pill-top ${pillVariant}">${escapeHtml(pillText)}</span>`;
+        const pillInlineHtml = `<span class="cache-pill cache-pill-inline ${pillVariant}">${escapeHtml(pillText)}</span>`;
         const startHms = fmtTimeHMS(s.startedAt || s.createdAt);
         return `
           <div class="step-row clickable ${isStepOpen ? 'expanded' : ''}" data-step-key="${escapeHtml(stepKey)}">
             <div class="step-top">
               <div class="step-title">
                 <span class="step-model" title="${escapeHtml(s.model)}">${escapeHtml(s.displayName || s.baseModel || s.model)}</span>
+                ${thinkingPillHtml(s.thinkingLevel)}
                 ${s.isCheckpoint ? `<span class="checkpoint-pill">${escapeHtml(t('checkpointTag'))}</span>` : ''}
               </div>
               <div class="step-right">
                 ${startHms ? `<span class="step-time">${escapeHtml(startHms)}</span>` : ''}
-                ${pillHtml}
+                ${pillTopHtml}
               </div>
             </div>
             <div class="step-bottom">
@@ -1735,7 +1788,7 @@
                 <span class="step-lat">${lat}</span>
                 <span class="step-tps">${tps}</span>
               </div>
-              <span class="step-tok">${tok}</span>
+              <span class="step-tok">${tok}${pillInlineHtml}</span>
             </div>
             ${isStepOpen ? renderStepDetailHtml(s) : ''}
           </div>
