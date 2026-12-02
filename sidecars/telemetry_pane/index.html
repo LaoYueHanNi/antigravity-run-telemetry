@@ -482,7 +482,95 @@
       flex-shrink: 0;
     }
     .tok-chart-wrap {
+      position: relative;
       margin-bottom: 10px;
+    }
+    .tok-tooltip {
+      position: absolute;
+      top: 0;
+      left: 0;
+      z-index: 30;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.1s ease;
+      background: var(--rt-surface);
+      border: 1px solid var(--rt-border);
+      border-radius: 8px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+      padding: 8px 10px;
+      min-width: 176px;
+      max-width: 236px;
+      font-size: 11px;
+      color: var(--rt-text);
+    }
+    .tok-tooltip.show {
+      opacity: 1;
+    }
+    .tok-tip-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .tok-tip-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .tok-tip-time {
+      font-family: var(--rt-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--rt-muted);
+      flex-shrink: 0;
+    }
+    .tok-tip-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 4px 10px;
+      font-family: var(--rt-mono);
+      font-size: 10.5px;
+    }
+    .tok-tip-kv {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .tok-tip-k {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--rt-muted);
+      font-family: var(--rt-font);
+      font-size: 10px;
+    }
+    .tok-tip-v {
+      font-weight: 600;
+      color: var(--rt-text);
+    }
+    .tok-tip-foot {
+      margin-top: 6px;
+      padding-top: 5px;
+      border-top: 1px solid var(--rt-border);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 8px;
+      font-family: var(--rt-mono);
+      font-size: 10px;
+      color: var(--rt-muted);
+    }
+    .tok-tip-hit {
+      color: var(--rt-live);
+      font-weight: 600;
+    }
+    :root[data-theme="dark"] .tok-tip-hit {
+      color: #86efac;
     }
     .tok-chart-svg {
       width: 100%;
@@ -1070,7 +1158,6 @@
         estCost: '估算费用',
         cacheHitRate: '缓存命中率',
         tokenUsageTitle: 'Token 用量明细',
-        tokAvgPrefix: '均 {val}',
         tokRecentRange: '近 {shown} / {total}',
         tokenUsageShort: 'Token 用量',
         byModelTitle: '按模型统计',
@@ -1143,7 +1230,6 @@
         estCost: 'Est. Cost',
         cacheHitRate: 'Cache Hit Rate',
         tokenUsageTitle: 'Token Usage (4 Items)',
-        tokAvgPrefix: 'avg {val}',
         tokRecentRange: 'Last {shown} / {total}',
         tokenUsageShort: 'Token Usage',
         byModelTitle: 'By Model',
@@ -1595,10 +1681,15 @@
       return pick * exp;
     }
 
+    let lastTokenChartItems = [];
+
     function renderStepTokenChartHtml(steps) {
       const MAX_BARS = 15;
       const visible = steps.slice(-MAX_BARS);
-      if (visible.length === 0) return '';
+      if (visible.length === 0) {
+        lastTokenChartItems = [];
+        return '';
+      }
       const startSeq = steps.length - visible.length + 1;
 
       const items = visible.map((s, idx) => {
@@ -1614,22 +1705,27 @@
           seq,
           labelNum: stepIndex !== null ? stepIndex : seq,
           model: s.displayName || s.baseModel || s.model || 'Unknown',
+          thinkingLevel: s.thinkingLevel || '',
+          timeStr: fmtTimeHMS(s.startedAt || s.createdAt),
           cache,
           inp,
           out,
           tot,
           hitPct,
+          latStr: s.latencyMs !== null && s.latencyMs !== undefined ? fmtMsPlain(s.latencyMs) : '',
+          tpsStr: s.tps !== null && s.tps !== undefined ? `${s.tps} t/s` : '',
+          costStr: fmtUsdInline(s.costUsd) || '',
         };
       });
+      lastTokenChartItems = items;
 
       const rawMax = Math.max(...items.map(it => it.tot), 1);
       const yMax = niceCeil4(rawMax);
-      const avgTok = items.reduce((acc, it) => acc + it.tot, 0) / items.length;
 
       const W = 360;
       const H = 128;
       const padL = 38;
-      const padR = 58;
+      const padR = 10;
       const padT = 10;
       const padB = 20;
       const plotW = W - padL - padR;
@@ -1648,13 +1744,12 @@
       }).join('');
 
       const slotW = plotW / Math.max(items.length, 1);
-      const barW = Math.min(14, Math.max(4, slotW * 0.56));
+      const barW = Math.min(16, Math.max(5, slotW * 0.58));
 
       const barsHtml = items.map((it, i) => {
         const slotX = padL + i * slotW;
         const cx = slotX + slotW / 2;
         const bx = cx - barW / 2;
-        const tip = `#${it.labelNum} ${it.model} · ${fmtNum(it.tot)} (${t('tokIn')} ${fmtNum(it.inp)} / ${t('tokOut')} ${fmtNum(it.out)} / ${t('tokCache')} ${fmtNum(it.cache)} · ${it.hitPct}%)`;
 
         const segs = [];
         if (it.tot > 0) {
@@ -1696,22 +1791,12 @@
         }
 
         return `
-          <g class="tok-bar-col">
+          <g class="tok-bar-col" data-tip-idx="${i}">
             <rect class="tok-bar-bg" x="${slotX.toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" rx="2" />
             ${segs.join('')}
-            <title>${escapeHtml(tip)}</title>
           </g>
         `;
       }).join('');
-
-      let avgLineHtml = '';
-      if (avgTok > 0) {
-        const avgY = baseY - Math.min(1, avgTok / yMax) * plotH;
-        avgLineHtml = `
-          <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${W - padR + 2}" y2="${avgY.toFixed(1)}" stroke="var(--rt-muted)" stroke-dasharray="2,2" stroke-width="1" opacity="0.65" />
-          <text x="${W - padR + 5}" y="${avgY.toFixed(1)}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(t('tokAvgPrefix', { val: fmtNum(Math.round(avgTok)) }))}</text>
-        `;
-      }
 
       const xTickIndices = new Set([0]);
       if (items.length > 1) xTickIndices.add(items.length - 1);
@@ -1726,11 +1811,65 @@
           <svg class="tok-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${escapeHtml(t('tokenUsageTitle'))}">
             ${yGridHtml}
             ${barsHtml}
-            ${avgLineHtml}
             ${xLabelsHtml}
           </svg>
+          <div class="tok-tooltip" aria-hidden="true"></div>
         </div>
       `;
+    }
+
+    function bindTokenChartTooltip() {
+      const wrap = document.querySelector('.tok-chart-wrap');
+      if (!wrap) return;
+      const tipEl = wrap.querySelector('.tok-tooltip');
+      if (!tipEl) return;
+
+      const showTip = (col) => {
+        const idx = Number(col.getAttribute('data-tip-idx'));
+        const it = lastTokenChartItems[idx];
+        if (!it) return;
+        const title = `#${it.labelNum} · ${it.model}${it.thinkingLevel ? ` (${it.thinkingLevel})` : ''}`;
+        const footParts = [];
+        footParts.push(`<span class="tok-tip-hit">${it.hitPct}%</span>`);
+        if (it.latStr) footParts.push(`<span>${escapeHtml(it.latStr)}</span>`);
+        if (it.tpsStr) footParts.push(`<span>${escapeHtml(it.tpsStr)}</span>`);
+        if (it.costStr) footParts.push(`<span>${escapeHtml(it.costStr)}</span>`);
+
+        tipEl.innerHTML = `
+          <div class="tok-tip-head">
+            <span class="tok-tip-title">${escapeHtml(title)}</span>
+            ${it.timeStr ? `<span class="tok-tip-time">${escapeHtml(it.timeStr)}</span>` : ''}
+          </div>
+          <div class="tok-tip-grid">
+            <div class="tok-tip-kv"><span class="tok-tip-k"><span class="swatch" style="background:var(--rt-c-in)"></span>${escapeHtml(t('tokIn'))}</span><span class="tok-tip-v">${fmtNum(it.inp)}</span></div>
+            <div class="tok-tip-kv"><span class="tok-tip-k"><span class="swatch" style="background:var(--rt-c-out)"></span>${escapeHtml(t('tokOut'))}</span><span class="tok-tip-v">${fmtNum(it.out)}</span></div>
+            <div class="tok-tip-kv"><span class="tok-tip-k"><span class="swatch" style="background:var(--rt-c-cache)"></span>${escapeHtml(t('tokCache'))}</span><span class="tok-tip-v">${fmtNum(it.cache)}</span></div>
+            <div class="tok-tip-kv"><span class="tok-tip-k">${escapeHtml(t('tokTotal'))}</span><span class="tok-tip-v">${fmtNum(it.tot)}</span></div>
+          </div>
+          <div class="tok-tip-foot">${footParts.join('')}</div>
+        `;
+        tipEl.classList.add('show');
+
+        const wrapRect = wrap.getBoundingClientRect();
+        const colRect = col.getBoundingClientRect();
+        const tipW = tipEl.offsetWidth || 190;
+        const tipH = tipEl.offsetHeight || 86;
+        const colCenterX = colRect.left - wrapRect.left + colRect.width / 2;
+        let left = colCenterX < wrapRect.width / 2
+          ? (colRect.right - wrapRect.left + 8)
+          : (colRect.left - wrapRect.left - tipW - 8);
+        left = Math.max(4, Math.min(wrapRect.width - tipW - 4, left));
+        const top = Math.max(2, Math.min(wrapRect.height - tipH - 2, (wrapRect.height - tipH) / 2));
+        tipEl.style.left = `${Math.round(left)}px`;
+        tipEl.style.top = `${Math.round(top)}px`;
+      };
+
+      wrap.querySelectorAll('.tok-bar-col').forEach((col) => {
+        col.addEventListener('mouseenter', () => showTip(col));
+      });
+      wrap.addEventListener('mouseleave', () => {
+        tipEl.classList.remove('show');
+      });
     }
 
     function renderKpiAndTokenHtml(m, opts = {}) {
@@ -2174,6 +2313,7 @@
           pollSession();
         });
       }
+      bindTokenChartTooltip();
       syncUnifiedWrap();
     }
 
