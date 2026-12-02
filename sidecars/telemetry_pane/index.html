@@ -465,6 +465,44 @@
     .bar-in { background: var(--rt-c-in); }
     .bar-out { background: var(--rt-c-out); }
     .bar-cache { background: var(--rt-c-cache); }
+    .section-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .section-title-row .section-title {
+      margin-bottom: 0;
+    }
+    .section-meta {
+      font-size: 10.5px;
+      font-family: var(--rt-mono);
+      color: var(--rt-muted);
+      flex-shrink: 0;
+    }
+    .tok-chart-wrap {
+      margin-bottom: 10px;
+    }
+    .tok-chart-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      overflow: visible;
+    }
+    .tok-bar-col .tok-bar-bg {
+      fill: transparent;
+      transition: fill 0.12s ease;
+    }
+    .tok-bar-col:hover .tok-bar-bg {
+      fill: var(--rt-surface-hover);
+    }
+    .tok-bar-col rect.seg {
+      transition: opacity 0.12s ease;
+    }
+    .tok-bar-col:hover rect.seg {
+      opacity: 0.88;
+    }
 
     .token-grid {
       display: grid;
@@ -1032,6 +1070,8 @@
         estCost: '估算费用',
         cacheHitRate: '缓存命中率',
         tokenUsageTitle: 'Token 用量明细',
+        tokAvgPrefix: '均 {val}',
+        tokRecentRange: '近 {shown} / {total}',
         tokenUsageShort: 'Token 用量',
         byModelTitle: '按模型统计',
         modelReqCount: '{n} 次',
@@ -1103,6 +1143,8 @@
         estCost: 'Est. Cost',
         cacheHitRate: 'Cache Hit Rate',
         tokenUsageTitle: 'Token Usage (4 Items)',
+        tokAvgPrefix: 'avg {val}',
+        tokRecentRange: 'Last {shown} / {total}',
         tokenUsageShort: 'Token Usage',
         byModelTitle: 'By Model',
         modelReqCount: '{n} reqs',
@@ -1544,6 +1586,150 @@
       });
     }
 
+    function niceCeil4(maxVal) {
+      if (!Number.isFinite(maxVal) || maxVal <= 0) return 4;
+      const exp = Math.pow(10, Math.floor(Math.log10(maxVal)));
+      const norm = maxVal / exp;
+      const steps = [1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10];
+      const pick = steps.find(s => s >= norm) || 10;
+      return pick * exp;
+    }
+
+    function renderStepTokenChartHtml(steps) {
+      const MAX_BARS = 15;
+      const visible = steps.slice(-MAX_BARS);
+      if (visible.length === 0) return '';
+      const startSeq = steps.length - visible.length + 1;
+
+      const items = visible.map((s, idx) => {
+        const cache = Math.max(0, Number(s.cacheReadTokens) || 0);
+        const inp = Math.max(0, Number(s.inputTokens) || 0);
+        const out = Math.max(0, Number(s.outputTokens) || 0);
+        const tot = cache + inp + out;
+        const hitDenom = inp + cache;
+        const hitPct = hitDenom > 0 ? Math.round((cache / hitDenom) * 100) : 0;
+        return {
+          seq: startSeq + idx,
+          model: s.displayName || s.baseModel || s.model || 'Unknown',
+          cache,
+          inp,
+          out,
+          tot,
+          hitPct,
+        };
+      });
+
+      const rawMax = Math.max(...items.map(it => it.tot), 1);
+      const yMax = niceCeil4(rawMax);
+      const avgTok = items.reduce((acc, it) => acc + it.tot, 0) / items.length;
+
+      const W = 360;
+      const H = 128;
+      const padL = 36;
+      const padR = 46;
+      const padT = 10;
+      const padB = 20;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const baseY = padT + plotH;
+
+      const yGridHtml = [0, 1, 2, 3, 4].map((step) => {
+        const ratio = step / 4;
+        const gy = baseY - ratio * plotH;
+        const dash = step === 0 ? '' : 'stroke-dasharray="2,3"';
+        const label = step === 0 ? '' : `<text x="${padL - 5}" y="${gy.toFixed(1)}" text-anchor="end" dominant-baseline="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(fmtNum(Math.round(yMax * ratio)))}</text>`;
+        return `
+          <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="var(--rt-border)" ${dash} stroke-width="1" />
+          ${label}
+        `;
+      }).join('');
+
+      const slotW = plotW / Math.max(items.length, 1);
+      const barW = Math.min(14, Math.max(4, slotW * 0.56));
+
+      const barsHtml = items.map((it, i) => {
+        const slotX = padL + i * slotW;
+        const cx = slotX + slotW / 2;
+        const bx = cx - barW / 2;
+        const tip = `#${it.seq} ${it.model} · ${fmtNum(it.tot)} (${t('tokIn')} ${fmtNum(it.inp)} / ${t('tokOut')} ${fmtNum(it.out)} / ${t('tokCache')} ${fmtNum(it.cache)} · ${it.hitPct}%)`;
+
+        const segs = [];
+        if (it.tot > 0) {
+          const totalH = Math.max(2, Math.min(plotH, (it.tot / yMax) * plotH));
+          const rawSegs = [
+            { key: 'cache', val: it.cache, color: 'var(--rt-c-cache)' },
+            { key: 'in', val: it.inp, color: 'var(--rt-c-in)' },
+            { key: 'out', val: it.out, color: 'var(--rt-c-out)' },
+          ].filter(s => s.val > 0);
+
+          const heights = rawSegs.map(s => (s.val / it.tot) * totalH);
+          const minSegH = 1.5;
+          let deficit = 0;
+          for (let j = 0; j < heights.length; j++) {
+            if (heights[j] < minSegH) {
+              deficit += minSegH - heights[j];
+              heights[j] = minSegH;
+            }
+          }
+          if (deficit > 0 && heights.length > 1) {
+            let maxIdx = 0;
+            for (let j = 1; j < heights.length; j++) {
+              if (heights[j] > heights[maxIdx]) maxIdx = j;
+            }
+            heights[maxIdx] = Math.max(minSegH, heights[maxIdx] - deficit);
+          }
+
+          let curY = baseY;
+          for (let j = 0; j < rawSegs.length; j++) {
+            const h = heights[j];
+            const isTop = j === rawSegs.length - 1;
+            const gap = (!isTop && h > 2.5) ? 0.6 : 0;
+            const drawH = Math.max(0.8, h - gap);
+            curY -= h;
+            const yPos = Math.max(padT, curY);
+            const rxAttr = isTop ? ' rx="1.5"' : '';
+            segs.push(`<rect class="seg" x="${bx.toFixed(1)}" y="${yPos.toFixed(1)}" width="${barW.toFixed(1)}" height="${drawH.toFixed(1)}" fill="${rawSegs[j].color}"${rxAttr} />`);
+          }
+        }
+
+        return `
+          <g class="tok-bar-col">
+            <rect class="tok-bar-bg" x="${slotX.toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" rx="2" />
+            ${segs.join('')}
+            <title>${escapeHtml(tip)}</title>
+          </g>
+        `;
+      }).join('');
+
+      let avgLineHtml = '';
+      if (avgTok > 0) {
+        const avgY = baseY - Math.min(1, avgTok / yMax) * plotH;
+        avgLineHtml = `
+          <line x1="${padL}" y1="${avgY.toFixed(1)}" x2="${W - padR + 2}" y2="${avgY.toFixed(1)}" stroke="var(--rt-muted)" stroke-dasharray="2,2" stroke-width="1" opacity="0.65" />
+          <text x="${W - padR + 5}" y="${avgY.toFixed(1)}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">${escapeHtml(t('tokAvgPrefix', { val: fmtNum(Math.round(avgTok)) }))}</text>
+        `;
+      }
+
+      const xTickIndices = new Set([0]);
+      if (items.length > 1) xTickIndices.add(items.length - 1);
+      if (items.length >= 5) xTickIndices.add(Math.floor((items.length - 1) / 2));
+      const xLabelsHtml = Array.from(xTickIndices).sort((a, b) => a - b).map((idx) => {
+        const cx = padL + (idx + 0.5) * slotW;
+        return `<text x="${cx.toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">#${items[idx].seq}</text>`;
+      }).join('');
+
+      return `
+        <div class="tok-chart-wrap">
+          <svg class="tok-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${escapeHtml(t('tokenUsageTitle'))}">
+            ${yGridHtml}
+            ${barsHtml}
+            ${avgLineHtml}
+            ${xLabelsHtml}
+          </svg>
+        </div>
+      `;
+    }
+
     function renderKpiAndTokenHtml(m, opts = {}) {
       const total = Math.max(1, m.totalTokens || 0);
       const pIn = (((m.inputTokens || 0) / total) * 100).toFixed(2);
@@ -1630,12 +1816,22 @@
         </div>
 
         <div class="card">
-          <div class="section-title">${escapeHtml(t('tokenUsageTitle'))}</div>
-          <div class="bar">
-            <div class="bar-seg bar-in" style="width:${pIn}%"></div>
-            <div class="bar-seg bar-out" style="width:${pOut}%"></div>
-            <div class="bar-seg bar-cache" style="width:${pCache}%"></div>
-          </div>
+          ${Array.isArray(opts.chartSteps) && opts.chartSteps.length > 0
+            ? `
+              <div class="section-title-row">
+                <div class="section-title">${escapeHtml(t('tokenUsageTitle'))}</div>
+                ${opts.chartSteps.length > 15 ? `<span class="section-meta">${escapeHtml(t('tokRecentRange', { shown: 15, total: opts.chartSteps.length }))}</span>` : ''}
+              </div>
+              ${renderStepTokenChartHtml(opts.chartSteps)}
+            `
+            : `
+              <div class="section-title">${escapeHtml(t('tokenUsageTitle'))}</div>
+              <div class="bar">
+                <div class="bar-seg bar-in" style="width:${pIn}%"></div>
+                <div class="bar-seg bar-out" style="width:${pOut}%"></div>
+                <div class="bar-seg bar-cache" style="width:${pCache}%"></div>
+              </div>
+            `}
           <div class="token-grid">
             <div class="token-item">
               <span class="token-name"><span class="swatch" style="background:var(--rt-c-in)"></span>${escapeHtml(t('tokIn'))}</span>
@@ -1888,16 +2084,28 @@
 
       const reversedRuns = runs.slice().reverse();
       let listBlocksHtml = '';
+      let chartSteps = [];
       if (selectionMode === 'all') {
-        const mainHtml = reversedRuns.map((r, i) => renderRunBlockHtml(r, '', `main-${r.runIndex}`, i < 3)).join('');
-        const childHtml = children.map((c, i) => renderChildCard(c, reversedRuns.length + i < 3)).join('');
+        const mainHtml = reversedRuns.map((r, i) => renderRunBlockHtml(r, '', `main-${r.runIndex}`, i < 1)).join('');
+        const childHtml = children.map((c, i) => renderChildCard(c, reversedRuns.length + i < 1)).join('');
         listBlocksHtml = mainHtml + childHtml;
+        const mainSteps = runs.flatMap(r => r.steps || []);
+        const subSteps = children.flatMap(c => (c.runs || []).flatMap(r => r.steps || []));
+        chartSteps = subSteps.length > 0
+          ? mainSteps.concat(subSteps).sort((a, b) => {
+              const ta = Date.parse(a.startedAt || a.createdAt || '') || 0;
+              const tb = Date.parse(b.startedAt || b.createdAt || '') || 0;
+              return ta - tb;
+            })
+          : mainSteps;
       } else if (selectionMode === 'main') {
-        listBlocksHtml = reversedRuns.map((r, i) => renderRunBlockHtml(r, '', `main-${r.runIndex}`, i < 3)).join('');
+        listBlocksHtml = reversedRuns.map((r, i) => renderRunBlockHtml(r, '', `main-${r.runIndex}`, i < 1)).join('');
+        chartSteps = runs.flatMap(r => r.steps || []);
       } else if (selectionMode === 'subagents') {
         listBlocksHtml = children.length > 0
-          ? children.map((c, i) => renderChildCard(c, i < 3)).join('')
+          ? children.map((c, i) => renderChildCard(c, i < 1)).join('')
           : `<div class="empty">${escapeHtml(t('noSubagents'))}</div>`;
+        chartSteps = children.flatMap(c => (c.runs || []).flatMap(r => r.steps || []));
       }
 
       const timingNotice = run.stepCount > 0 && run.timedSteps === 0
@@ -1915,7 +2123,7 @@
           </span>
         </div>
 
-        ${renderKpiAndTokenHtml(run, { kpiMode: 'session', showModelBreakdown: true })}
+        ${renderKpiAndTokenHtml(run, { kpiMode: 'session', showModelBreakdown: true, chartSteps })}
 
         ${timingNotice}
 
