@@ -1608,8 +1608,11 @@
         const tot = cache + inp + out;
         const hitDenom = inp + cache;
         const hitPct = hitDenom > 0 ? Math.round((cache / hitDenom) * 100) : 0;
+        const stepIndex = typeof s.stepIndex === 'number' ? s.stepIndex : null;
+        const seq = startSeq + idx;
         return {
-          seq: startSeq + idx,
+          seq,
+          labelNum: stepIndex !== null ? stepIndex : seq,
           model: s.displayName || s.baseModel || s.model || 'Unknown',
           cache,
           inp,
@@ -1625,8 +1628,8 @@
 
       const W = 360;
       const H = 128;
-      const padL = 36;
-      const padR = 46;
+      const padL = 38;
+      const padR = 58;
       const padT = 10;
       const padB = 20;
       const plotW = W - padL - padR;
@@ -1651,7 +1654,7 @@
         const slotX = padL + i * slotW;
         const cx = slotX + slotW / 2;
         const bx = cx - barW / 2;
-        const tip = `#${it.seq} ${it.model} · ${fmtNum(it.tot)} (${t('tokIn')} ${fmtNum(it.inp)} / ${t('tokOut')} ${fmtNum(it.out)} / ${t('tokCache')} ${fmtNum(it.cache)} · ${it.hitPct}%)`;
+        const tip = `#${it.labelNum} ${it.model} · ${fmtNum(it.tot)} (${t('tokIn')} ${fmtNum(it.inp)} / ${t('tokOut')} ${fmtNum(it.out)} / ${t('tokCache')} ${fmtNum(it.cache)} · ${it.hitPct}%)`;
 
         const segs = [];
         if (it.tot > 0) {
@@ -1715,7 +1718,7 @@
       if (items.length >= 5) xTickIndices.add(Math.floor((items.length - 1) / 2));
       const xLabelsHtml = Array.from(xTickIndices).sort((a, b) => a - b).map((idx) => {
         const cx = padL + (idx + 0.5) * slotW;
-        return `<text x="${cx.toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">#${items[idx].seq}</text>`;
+        return `<text x="${cx.toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="9" fill="var(--rt-muted)" font-family="var(--rt-mono)">#${items[idx].labelNum}</text>`;
       }).join('');
 
       return `
@@ -2091,11 +2094,22 @@
         listBlocksHtml = mainHtml + childHtml;
         const mainSteps = runs.flatMap(r => r.steps || []);
         const subSteps = children.flatMap(c => (c.runs || []).flatMap(r => r.steps || []));
+        const toStepTimeMs = (s) => {
+          const raw = s.startedAt ?? s.createdAt;
+          if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+          if (typeof raw === 'string' && raw) {
+            const ms = Date.parse(raw);
+            if (!Number.isNaN(ms)) return ms;
+          }
+          return 0;
+        };
         chartSteps = subSteps.length > 0
           ? mainSteps.concat(subSteps).sort((a, b) => {
-              const ta = Date.parse(a.startedAt || a.createdAt || '') || 0;
-              const tb = Date.parse(b.startedAt || b.createdAt || '') || 0;
-              return ta - tb;
+              const dt = toStepTimeMs(a) - toStepTimeMs(b);
+              if (dt !== 0) return dt;
+              const ai = typeof a.stepIndex === 'number' ? a.stepIndex : 0;
+              const bi = typeof b.stepIndex === 'number' ? b.stepIndex : 0;
+              return ai - bi;
             })
           : mainSteps;
       } else if (selectionMode === 'main') {
